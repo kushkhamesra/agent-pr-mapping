@@ -457,7 +457,17 @@ class Model:
         tree = rex_sessions()
         if REX and not tree:
             self.error = "Rex returned no sessions (try: agent-prs --debug)."
-        self.current = current_session_id(tree, self.session_arg)
+        self.current = (current_session_id(tree, self.session_arg)
+                        or current_session_id(tree, os.environ.get("REX_SESSION", "")))
+        block = os.environ.get("REX_BLOCK", "").split(":")[-1]
+        if not self.current and block:
+            for s in tree:
+                for w in as_list(rex_json("window", "ls", "-s", s["id"], "--short=false")):
+                    if block in json.dumps(w):
+                        self.current = s["id"]
+                        break
+                if self.current:
+                    break
         self.loaded_all = True  # "Needs you" covers every session, so always read them all
         targets = tree
         step("rex sessions")
@@ -588,7 +598,7 @@ class Model:
                 tabs.append(("tab", {"label": t["label"], "session": s["name"], "where": where, "prs": prs,
                                      "sid": s["id"], "sname": s["name"], "wid": t.get("id"), "pos": t.get("pos")}))
             if tabs and in_view(s):
-                if show_all:
+                if show_all or not self.current:
                     items.append(("session", s["name"]))
                 items += tabs
         seen, uniq = set(), []
@@ -942,7 +952,7 @@ def tui_panels(stdscr, model, args):
         summary = f"{n_open} open · {n_needs} need{'s' if n_needs == 1 else ''} you"
         if show_closed:
             summary += " · showing merged"
-        put(stdscr, 0, max(len(scope) + 3, w - len(summary) - 2), summary, C["dim"])
+        put(stdscr, 0, len(scope) + 4, summary, C["dim"])
         put(stdscr, 1, 0, "─" * (w - 1), C["dim"])
 
         narrow = w < 64
@@ -969,7 +979,7 @@ def tui_panels(stdscr, model, args):
                 else:
                     name, attr = data["label"], 0
                     count = sum(1 for p in data["prs"] if p[2] in ("open", "draft")) if not show_closed else len(data["prs"])
-                indent = 3 if (kind == "tab" and show_all) else 1
+                indent = 3 if (kind == "tab" and (show_all or not model.current)) else 1
                 cnt = str(count) if count else "–"
                 label_w = lw - indent - len(cnt) - 3
                 text = name if len(name) <= label_w else name[:label_w - 1] + "…"
@@ -995,37 +1005,47 @@ def tui_panels(stdscr, model, args):
         elif rsel >= rtop + list_h:
             rtop = rsel - list_h + 1
         numw = max((len(r[0][0].split("#")[1]) + 1 for r in rows), default=4)
-        for y, (p, target) in enumerate(rows[rtop:rtop + list_h]):
-            i = rtop + y
-            key, discussed, st = p
-            origin = target["where"] if (target and not target.get("own")) else ""
+
+        def row_text(p, target):
+            key, discussed = p[0], p[1]
             pr = model.statuses.get(key) or {}
-            label, tone = badge(pr)
-            num = "#" + key.split("#")[1]
             repo = key.split("#")[0]
             title = pr.get("title") or key
             if repo not in HIDDEN_REPOS:
                 title += f" · {repo.split('/')[-1]}"
             if discussed:
                 title = "(discussed) " + title
-            right_w = 13 + numw
-            tw = max(4, rw - 3 - right_w)
-            if len(title) > tw:
-                title = title[:tw - 1] + "…"
+            origin = target["where"] if (target and not target.get("own")) else ""
+            return origin, title
+
+        texts = [row_text(p, t) for p, t in rows]
+        # Column widths come from the content, so the status and number sit
+        # right after the titles even if the terminal reports a wrong width.
+        fixed = 2 + 2 + 12 + numw + 1
+        ow = min(max((len(o) for o, _ in texts), default=0), max(12, (rw - fixed) * 2 // 5))
+        tw = min(max((len(t) for _, t in texts), default=0), max(8, rw - fixed - (ow + 2 if ow else 0)))
+
+        def fit(text, width):
+            return text if len(text) <= width else text[:max(1, width - 1)] + "…"
+
+        for y, (p, target) in enumerate(rows[rtop:rtop + list_h]):
+            i = rtop + y
+            key, discussed, st = p
+            origin, title = texts[i]
+            label, tone = badge(model.statuses.get(key) or {})
+            num = "#" + key.split("#")[1]
             yy = list_top + y
             hl = curses.A_REVERSE if (i == rsel and focus == "right") else (curses.A_BOLD if i == rsel else 0)
-            put(stdscr, yy, x0, DOT.get(st, "·") + " ", C.get(st, 0) | (hl & curses.A_REVERSE))
-            if origin:
-                ow = min(len(origin), max(8, tw // 2))
-                otext = origin if len(origin) <= ow else origin[:ow - 1] + "…"
-                rest = tw - len(otext) - 2
-                t2 = title if len(title) <= rest else title[:max(1, rest - 1)] + "…"
-                put(stdscr, yy, x0 + 2, f"{otext}  ", hl | C["accent"])
-                put(stdscr, yy, x0 + 4 + len(otext), f"{t2:<{max(0, rest)}} ", hl)
-            else:
-                put(stdscr, yy, x0 + 2, f"{title:<{tw}} ", hl | (C["dim"] if discussed else 0))
-            put(stdscr, yy, x0 + 3 + tw, f"{label:<12}", C.get(tone, 0) | (hl & curses.A_REVERSE))
-            put(stdscr, yy, x0 + 3 + tw + 12, f"{num:>{numw + 1}}", C["dim"] | (hl & curses.A_REVERSE))
+            x = x0
+            put(stdscr, yy, x, DOT.get(st, "·") + " ", C.get(st, 0) | (hl & curses.A_REVERSE))
+            x += 2
+            if ow:
+                put(stdscr, yy, x, f"{fit(origin, ow):<{ow}}  ", hl | C["accent"])
+                x += ow + 2
+            put(stdscr, yy, x, f"{fit(title, tw):<{tw}}  ", hl | (C["dim"] if discussed else 0))
+            x += tw + 2
+            put(stdscr, yy, x, f"{label:<12}", C.get(tone, 0) | (hl & curses.A_REVERSE))
+            put(stdscr, yy, x + 12, f"{num:>{numw}}", C["dim"] | (hl & curses.A_REVERSE))
 
         # detail for the highlighted PR
         if rows:
@@ -1071,7 +1091,9 @@ def tui_panels(stdscr, model, args):
         if ch == ord("v"):
             keep()
             return "switch"
-        if ch == ord("?"):
+        if ch == curses.KEY_RESIZE:
+            stdscr.clear()
+        elif ch == ord("?"):
             help_on = not help_on
         elif ch == ord("s"):
             model.sort_busy = not model.sort_busy

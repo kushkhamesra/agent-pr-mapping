@@ -279,6 +279,36 @@ def test_needs_you_and_go_to(env, home):
     read(1)
 
 
+def test_wide_layout_and_block_detection(env, home):
+    # A very wide terminal: status and number must sit right after the titles,
+    # and with no --session the tool finds its session from $REX_BLOCK.
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.clear()
+        os.environ.update(env, TERM="xterm-256color", REX_BLOCK="block:01aa-b2")
+        os.execvp(sys.executable, [sys.executable, AGENT_PRS])
+    import fcntl, struct, termios
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 300, 0, 0))
+    buf = b""
+    end = time.time() + 3
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                buf += os.read(fd, 65536)
+            except OSError:
+                break
+    os.write(fd, b"q")
+    time.sleep(0.5)
+    text = buf.decode(errors="ignore")
+    check("REX_BLOCK picks the session", "Payments" in text and "All sessions" not in text, text[-400:])
+    # the needs-you row: find "PR 120 title" then the badge shortly after it
+    import re
+    plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", " ", text)
+    m = re.search(r"PR 120 title.{0,40}?✗ checks", plain)
+    check("status sits right after the title on wide screens", bool(m), plain[-600:])
+
+
 def test_herdr(env, home):
     hdir = os.path.join(home, ".config", "herdr")
     os.makedirs(hdir)
@@ -308,6 +338,7 @@ def main():
         test_debug(env)
         test_interactive(env, home)
         test_needs_you_and_go_to(env, home)
+        test_wide_layout_and_block_detection(env, home)
         test_herdr(env, home)
     finally:
         shutil.rmtree(home, ignore_errors=True)
