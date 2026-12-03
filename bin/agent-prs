@@ -508,6 +508,11 @@ class Model:
                 self.unlinked += 1
         save_json(self.scan_cache_path, self.cache)
         self.sessions = tree
+        # Opened from a session with no agent conversations (e.g. an "Overview"
+        # session): show every session instead of an empty one.
+        here = next((x for x in tree if x["id"] == self.current), None)
+        if here and not any(t.get("convs") for t in here.get("tabs") or []):
+            self.current = None
         step("scan logs")
 
         stale = force_github or time.time() - self.status_time > STATUS_TTL

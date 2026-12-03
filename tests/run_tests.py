@@ -22,6 +22,7 @@ C2 = "bbbbbbbb-2222-4222-8222-222222222222"  # opens #90 (merged) and #120 (fail
 C3 = "cccccccc-3333-4333-8333-333333333333"  # linked only through links.json
 S1 = "session:01aa0000-0000-7000-8000-000000000001"
 S2 = "session:01aa0000-0000-7000-8000-000000000002"
+S3 = "session:01aa0000-0000-7000-8000-000000000003"  # "Overview": no agent tabs
 
 FAKE_REX = textwrap.dedent(f'''\
     #!/usr/bin/env python3
@@ -35,10 +36,13 @@ FAKE_REX = textwrap.dedent(f'''\
     def out(x): print(json.dumps(x))
     if a[:1] == ["ls"]:
         out({{"sessions": [{{"session_id": "{S1}", "label": "Payments"}},
-                           {{"session_id": "{S2}", "label": "Docs"}}]}})
+                           {{"session_id": "{S2}", "label": "Docs"}},
+                           {{"session_id": "{S3}", "label": "Overview"}}]}})
     elif a[:2] == ["window", "ls"]:
         s = a[a.index("-s") + 1]
-        if s == "{S1}":
+        if s == "{S3}":
+            wins = [("window:01aa-w9", "zsh", "block:01aa-b9")]
+        elif s == "{S1}":
             wins = [("window:01aa-w1", "Webhooks", "block:01aa-b1"), ("window:01aa-w2", "Refunds", "block:01aa-b2")]
         else:
             wins = [("window:01aa-w3", "Guides", "block:01aa-b3")]
@@ -171,6 +175,11 @@ def test_plain(env):
     check("--all shows every session", "Docs" in out and "Guides" in out, out)
     check("links.json fallback works", "#130" in out, out)
     check("--closed and --discussed", "#90" in out and "#50" in out and "(discussed)" in out, out)
+
+
+def test_overview_shows_everything(env):
+    out = run(env, "--plain", "--session", "Overview")
+    check("a session with no agent tabs shows every session", "== Payments ==" in out and "== Docs ==" in out, out)
 
 
 def test_config(env, home):
@@ -334,6 +343,7 @@ def main():
     home, env = setup()
     try:
         test_plain(env)
+        test_overview_shows_everything(env)
         test_config(env, home)
         test_debug(env)
         test_interactive(env, home)
