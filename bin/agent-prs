@@ -649,14 +649,31 @@ def plain(model, args):
 
 
 CLIENT_RE = re.compile(r'"owner":\s*"(client:[^"]+)"')
-_SELECT = {}  # cached: which argument session.select takes
+_SELECT = {}  # cached: session.select's arguments
+
+
+GOTO_LOG = os.path.join(CACHE_DIR, "goto.log")
+
+
+def goto_log(line):
+    """Only writes when AGENT_PRS_DEBUG=1 is set, for troubleshooting `g`."""
+    if os.environ.get("AGENT_PRS_DEBUG") != "1":
+        return
+    try:
+        os.makedirs(os.path.dirname(GOTO_LOG), exist_ok=True)
+        with open(GOTO_LOG, "a") as f:
+            f.write(time.strftime("%H:%M:%S ") + line + "\n")
+    except OSError:
+        pass
 
 
 def rex_run(*args, timeout=10):
     try:
         out = subprocess.run([REX, *args], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
+        goto_log(f"rex {' '.join(args)} -> error {e}")
         return 1, str(e)
+    goto_log(f"rex {' '.join(args)} -> rc={out.returncode} out={out.stdout.strip()[:300]!r} err={out.stderr.strip()[:300]!r}")
     msg = (out.stderr.strip() or out.stdout.strip()).splitlines()
     return out.returncode, (msg[-1] if msg else "")
 
@@ -674,12 +691,13 @@ def app_client(model):
     return max(counts, key=counts.get) if counts else None
 
 
-def select_arg_names(client):
-    """Argument names session.select accepts, read from `rex actions --json`."""
-    if "names" in _SELECT:
-        return _SELECT["names"]
-    names = []
+def select_schema(client):
+    """session.select's argument names, from `rex actions --json` (cached).
+    Rex documents them there: session_id (required) and window_id."""
+    if "props" in _SELECT:
+        return _SELECT["props"]
     cmd = (["-C", client] if client else []) + ["actions", "--json"]
+    props = {}
     try:
         out = subprocess.run([REX, *cmd], capture_output=True, text=True, timeout=10)
         data = json.loads(out.stdout or "null")
@@ -688,52 +706,42 @@ def select_arg_names(client):
     entries = data if isinstance(data, list) else (as_list(data) if data else [])
     for e in entries:
         if isinstance(e, dict) and pick(e, "name", "action", "id") == "session.select":
-            blob = json.dumps(e)
-            names = re.findall(r'"(?:name|key)":\s*"([a-z_]+)"', blob)
-            for k in ("args", "arguments", "params", "schema", "properties"):
-                if isinstance(e.get(k), dict):
-                    names += list(e[k].keys())
-                    if isinstance(e[k].get("properties"), dict):
-                        names += list(e[k]["properties"].keys())
-            names = [n for n in dict.fromkeys(names) if n not in ("session.select", "name", "action")]
+            goto_log("action schema: " + json.dumps(e)[:800])
+            args = e.get("args")
+            if isinstance(args, dict) and isinstance(args.get("properties"), dict):
+                props = args["properties"]
+            elif isinstance(args, list):
+                props = {a.get("name"): a for a in args if isinstance(a, dict) and a.get("name")}
             break
-    guesses = sorted(names, key=lambda n: (0 if "session" in n else 1 if "id" in n else 2))
-    _SELECT["names"] = list(dict.fromkeys(guesses + ["session_id", "session", "id", "target"]))
-    return _SELECT["names"]
+    _SELECT["props"] = props
+    return props
 
 
 def go_to_tab(target, model):
-    """Show a Rex tab in the app: switch the app to the tab's session, then to
-    the tab. Returns an error message, or None on success."""
+    """Show a Rex tab in the app with Rex's "Go to Session" action, which takes
+    the session and the window (tab) to show. Returns an error, or None."""
     if not REX or not target.get("sid"):
         return "no Rex session id"
     client = app_client(model)
     pre = ["-C", client] if client else []
-    # 1. make it the session's active tab (server side)
+    goto_log(f"--- g pressed: target={json.dumps({k: v for k, v in target.items() if k != 'own'})} client={client}")
+    props = select_schema(client)
+    sess_arg = "session_id" if ("session_id" in props or not props) else next(
+        (n for n in props if "session" in n), "session_id")
+    args = [f"{sess_arg}={target['sid']}"]
+    if target.get("wid") and ("window_id" in props or not props):
+        args.append(f"window_id={target['wid']}")
+    rc, msg = rex_run(*pre, "do", "session.select", *args)
+    if rc == 0:
+        return None
+    if "Remote Control" in msg:
+        return msg
+    # Older Rex without window_id: switch session, then make the tab active.
+    rc, msg2 = rex_run(*pre, "do", "session.select", args[0])
+    if rc != 0:
+        return f"session.select failed: {msg2 or msg}"
     if target.get("wid"):
         rex_run("window", "focus", target["wid"], "-s", target["sid"])
-    # 2. switch the app to the session
-    first_err = None
-    if _SELECT.get("works"):
-        tries = [_SELECT["works"]]
-    else:
-        tries = [(n, kind) for n in select_arg_names(client) for kind in ("sid", "sname")]
-    switched = False
-    for name, kind in tries:
-        value = target.get(kind)
-        if not value:
-            continue
-        rc, msg = rex_run(*pre, "do", "session.select", f"{name}={value}")
-        if rc == 0:
-            _SELECT["works"] = (name, kind)
-            switched = True
-            break
-        first_err = first_err or msg
-    if not switched:
-        return f"session.select failed: {first_err or 'unknown error'} (is Remote Control on in Rex settings?)"
-    # 3. go to the tab by position
-    if target.get("pos"):
-        rex_run(*pre, "do", "client.tab.goto", f"index={target['pos']}")
     return None
 
 

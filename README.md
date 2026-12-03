@@ -57,7 +57,7 @@ Press **Alt+Cmd+P** in any Rex session, or run `agent-prs` in a Rex tab.
 | `↑` `↓` | Move |
 | `←` `→` / `Tab` | Switch panel |
 | `Enter` | Open the PR in your browser |
-| `g` | Go to the Rex tab the PR came from |
+| `g` | Go to the Rex tab the PR came from (needs **Remote Control** on in Rex Settings › General) |
 | `J` / `K` | Move the selected tab down / up (saved) |
 | `s` | Sort tabs by open PRs |
 | `a` | This session / all sessions |
@@ -75,6 +75,8 @@ agent-prs --all       # every session
 agent-prs --plain     # print once, no interactive screen
 agent-prs --debug     # show what Rex reports and which conversation each tab matched
 ```
+
+If `g` doesn't take you to the right tab, run with `AGENT_PRS_DEBUG=1 agent-prs`. Each press of `g` is logged to `~/.cache/agent-prs/goto.log`.
 
 ## How tabs are matched to conversations
 

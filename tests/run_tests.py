@@ -64,10 +64,14 @@ FAKE_REX = textwrap.dedent(f'''\
     elif a[:2] == ["window", "new"]:
         out({{"window_id": "window:new"}})
     elif a[:1] == ["actions"]:
-        out([{{"name": "session.select", "args": [{{"name": "session", "type": "string"}}]}},
-             {{"name": "client.tab.goto", "args": [{{"name": "index", "type": "number"}}]}}])
+        # the shape real Rex returns (from `rex -C <client> actions --json`)
+        out([{{"name": "session.select", "kind": "client", "title": "Go to Session",
+              "args": {{"type": "object", "required": ["session_id"], "properties": {{
+                  "session_id": {{"type": "string"}}, "window_id": {{"type": "string"}}}}}}}},
+             {{"name": "client.tab.goto", "kind": "client",
+              "args": {{"type": "object", "properties": {{"index": {{"type": "integer"}}}}}}}}])
     elif a[:2] == ["do", "session.select"]:
-        if client != "client:01aa-app" or not a[2].startswith("session=session:"):
+        if client != "client:01aa-app" or not a[2].startswith("session_id=session:"):
             sys.stderr.write("unknown argument " + a[2] + "\\n"); sys.exit(1)
     elif a[:2] == ["do", "client.tab.goto"]:
         pass
@@ -278,11 +282,10 @@ def test_needs_you_and_go_to(env, home):
     os.write(fd, b"g")
     read(1.0)
     calls = [json.loads(l) for l in open(os.path.join(home, "rex-calls.log"))]
-    focus = [c for c in calls if c[:2] == ["window", "focus"]]
-    check("g focuses the PR's Rex tab", bool(focus) and focus[0][3:5] == ["-s", S1], calls[-5:])
     selects = [c for c in calls if "session.select" in c]
-    check("g switches the app to that session", ["-C", "client:01aa-app", "do", "session.select", "session=" + S1] in selects, selects)
-    check("g goes to the tab by position", ["-C", "client:01aa-app", "do", "client.tab.goto", "index=2"] in calls, calls[-5:])
+    check("g shows that session and tab in the app",
+          ["-C", "client:01aa-app", "do", "session.select", "session_id=" + S1, "window_id=window:01aa-w2"] in selects, selects)
+    check("g doesn't count tabs by position", not any("client.tab.goto" in c for c in calls), calls[-5:])
     check("g shows where it switched", "Switched to" in buf.decode(errors="ignore"))
     os.write(fd, b"q")
     read(1)
