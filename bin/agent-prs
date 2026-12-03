@@ -201,7 +201,7 @@ def load_window(sid, i, w):
                 ins = rex_json("block", "inspect", bid, "-s", sid) if bid else None
                 if ins:
                     blob.append(json.dumps(ins))
-    return {"id": wid, "label": label(w) or f"Tab {i + 1}", "blob": "\n".join(blob)}
+    return {"id": wid, "label": label(w) or f"Tab {i + 1}", "pos": i + 1, "blob": "\n".join(blob)}
 
 
 def load_tabs(sessions, progress):
@@ -583,10 +583,10 @@ class Model:
                     continue
                 prs = self.tab_prs(t, show_closed, show_discussed)
                 where = f"{s['name']} › {t['label']}"
-                target = {"sid": s["id"], "wid": t.get("id"), "where": where}
+                target = {"sid": s["id"], "sname": s["name"], "wid": t.get("id"), "pos": t.get("pos"), "where": where}
                 needs += [(p, target) for p in self.tab_prs(t, False, False) if needs_reason(self.statuses.get(p[0]))]
                 tabs.append(("tab", {"label": t["label"], "session": s["name"], "where": where, "prs": prs,
-                                     "sid": s["id"], "wid": t.get("id")}))
+                                     "sid": s["id"], "sname": s["name"], "wid": t.get("id"), "pos": t.get("pos")}))
             if tabs and in_view(s):
                 if show_all:
                     items.append(("session", s["name"]))
@@ -633,15 +633,93 @@ def plain(model, args):
         print("Note:", model.error)
 
 
-def go_to_tab(sid, wid):
-    """Focus a Rex tab. Returns an error message, or None on success."""
-    if not REX or not wid:
-        return "no Rex tab id"
+CLIENT_RE = re.compile(r'"owner":\s*"(client:[^"]+)"')
+_SELECT = {}  # cached: which argument session.select takes
+
+
+def rex_run(*args, timeout=10):
     try:
-        out = subprocess.run([REX, "window", "focus", wid, "-s", sid], capture_output=True, text=True, timeout=10)
+        out = subprocess.run([REX, *args], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
-        return str(e)
-    return None if out.returncode == 0 else (out.stderr.strip() or out.stdout.strip() or "rex window focus failed")
+        return 1, str(e)
+    msg = (out.stderr.strip() or out.stdout.strip()).splitlines()
+    return out.returncode, (msg[-1] if msg else "")
+
+
+def app_client(model):
+    """The Rex app client to drive: $REX_CLIENT, else the client that owns the
+    most tabs (Rex lists it as each block's "owner")."""
+    if os.environ.get("REX_CLIENT"):
+        return os.environ["REX_CLIENT"]
+    counts = {}
+    for s in model.sessions:
+        for t in s.get("tabs") or []:
+            for c in CLIENT_RE.findall(t.get("blob", "")):
+                counts[c] = counts.get(c, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
+def select_arg_names(client):
+    """Argument names session.select accepts, read from `rex actions --json`."""
+    if "names" in _SELECT:
+        return _SELECT["names"]
+    names = []
+    cmd = (["-C", client] if client else []) + ["actions", "--json"]
+    try:
+        out = subprocess.run([REX, *cmd], capture_output=True, text=True, timeout=10)
+        data = json.loads(out.stdout or "null")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        data = None
+    entries = data if isinstance(data, list) else (as_list(data) if data else [])
+    for e in entries:
+        if isinstance(e, dict) and pick(e, "name", "action", "id") == "session.select":
+            blob = json.dumps(e)
+            names = re.findall(r'"(?:name|key)":\s*"([a-z_]+)"', blob)
+            for k in ("args", "arguments", "params", "schema", "properties"):
+                if isinstance(e.get(k), dict):
+                    names += list(e[k].keys())
+                    if isinstance(e[k].get("properties"), dict):
+                        names += list(e[k]["properties"].keys())
+            names = [n for n in dict.fromkeys(names) if n not in ("session.select", "name", "action")]
+            break
+    guesses = sorted(names, key=lambda n: (0 if "session" in n else 1 if "id" in n else 2))
+    _SELECT["names"] = list(dict.fromkeys(guesses + ["session_id", "session", "id", "target"]))
+    return _SELECT["names"]
+
+
+def go_to_tab(target, model):
+    """Show a Rex tab in the app: switch the app to the tab's session, then to
+    the tab. Returns an error message, or None on success."""
+    if not REX or not target.get("sid"):
+        return "no Rex session id"
+    client = app_client(model)
+    pre = ["-C", client] if client else []
+    # 1. make it the session's active tab (server side)
+    if target.get("wid"):
+        rex_run("window", "focus", target["wid"], "-s", target["sid"])
+    # 2. switch the app to the session
+    first_err = None
+    if _SELECT.get("works"):
+        tries = [_SELECT["works"]]
+    else:
+        tries = [(n, kind) for n in select_arg_names(client) for kind in ("sid", "sname")]
+    switched = False
+    for name, kind in tries:
+        value = target.get(kind)
+        if not value:
+            continue
+        rc, msg = rex_run(*pre, "do", "session.select", f"{name}={value}")
+        if rc == 0:
+            _SELECT["works"] = (name, kind)
+            switched = True
+            break
+        first_err = first_err or msg
+    if not switched:
+        return f"session.select failed: {first_err or 'unknown error'} (is Remote Control on in Rex settings?)"
+    # 3. go to the tab by position
+    if target.get("pos"):
+        rex_run(*pre, "do", "client.tab.goto", f"index={target['pos']}")
+    return None
 
 
 def open_url(url):
@@ -839,7 +917,8 @@ def tui_panels(stdscr, model, args):
     def right_rows(item):
         if item[0] == "needs":
             return [(p, target) for p, target in item[1]]
-        tgt = {"sid": item[1]["sid"], "wid": item[1]["wid"], "where": item[1]["where"], "own": True}
+        tgt = {k: item[1][k] for k in ("sid", "sname", "wid", "pos", "where")}
+        tgt["own"] = True
         return [(p, tgt) for p in item[1]["prs"]]
 
     def draw(msg=""):
@@ -1044,9 +1123,9 @@ def tui_panels(stdscr, model, args):
                     target = rows[min(rsel, len(rows) - 1)][1]
             elif selectable and items[selectable[lsel]][0] == "tab":
                 d = items[selectable[lsel]][1]
-                target = {"sid": d["sid"], "wid": d["wid"], "where": d["where"]}
+                target = {k: d[k] for k in ("sid", "sname", "wid", "pos", "where")}
             if target:
-                err = go_to_tab(target["sid"], target["wid"])
+                err = go_to_tab(target, model)
                 flash[:] = [f"Couldn't switch to {target['where']}: {err}" if err else f"Switched to {target['where']}",
                             time.time() + 4]
         elif ch == ord("a"):
