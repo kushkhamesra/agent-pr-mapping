@@ -223,6 +223,48 @@ def test_interactive(env, home):
     check("q quits", not alive())
 
 
+def test_needs_you_and_go_to(env, home):
+    # Started in the Docs session: "Needs you" still lists Payments' failing PR,
+    # labeled with where it came from, and g focuses that tab.
+    os.makedirs(os.path.join(home, ".config", "agent-prs"), exist_ok=True)
+    with open(os.path.join(home, ".config", "agent-prs", "prefs.json"), "w") as f:
+        json.dump({"view": "panels"}, f)
+    open(os.path.join(home, "rex-calls.log"), "w").close()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.clear()
+        os.environ.update(env, TERM="xterm-256color", COLUMNS="110", LINES="20")
+        os.execvp(sys.executable, [sys.executable, AGENT_PRS, "--session", "Docs"])
+    buf = b""
+
+    def read(t=1.0):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                try:
+                    buf += os.read(fd, 65536)
+                except OSError:
+                    return
+
+    read(3)
+    text = buf.decode(errors="ignore")
+    check("Needs you includes other sessions", "Payments › Refunds" in text, text[-800:])
+    os.write(fd, b"\t")
+    read(0.5)
+    rows = [l for l in text.splitlines()]
+    # first Needs-you row is the failing #120 from Payments › Refunds (sorted before Docs' #130)
+    os.write(fd, b"g")
+    read(1.0)
+    calls = [json.loads(l) for l in open(os.path.join(home, "rex-calls.log"))]
+    focus = [c for c in calls if c[:2] == ["window", "focus"]]
+    check("g focuses the PR's Rex tab", bool(focus) and focus[0][3:5] == ["-s", S1], calls[-5:])
+    check("g shows where it switched", "Switched to" in buf.decode(errors="ignore"))
+    os.write(fd, b"q")
+    read(1)
+
+
 def test_herdr(env, home):
     hdir = os.path.join(home, ".config", "herdr")
     os.makedirs(hdir)
@@ -251,6 +293,7 @@ def main():
         test_config(env, home)
         test_debug(env)
         test_interactive(env, home)
+        test_needs_you_and_go_to(env, home)
         test_herdr(env, home)
     finally:
         shutil.rmtree(home, ignore_errors=True)

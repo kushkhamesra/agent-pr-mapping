@@ -458,8 +458,8 @@ class Model:
         if REX and not tree:
             self.error = "Rex returned no sessions (try: agent-prs --debug)."
         self.current = current_session_id(tree, self.session_arg)
-        self.loaded_all = load_all or not self.current
-        targets = tree if self.loaded_all else [s for s in tree if s["id"] == self.current]
+        self.loaded_all = True  # "Needs you" covers every session, so always read them all
+        targets = tree
         step("rex sessions")
         load_tabs(targets, say)
         step(f"rex tabs ({sum(len(s['tabs']) for s in targets)})")
@@ -572,9 +572,9 @@ class Model:
     def panels(self, show_all, show_closed, show_discussed):
         """Left-panel items: ('needs', [(pr, tab label)]), ('session', name),
         ('tab', {label, session, prs})."""
-        sessions = self.sessions if (show_all or not self.current) else [s for s in self.sessions if s["id"] == self.current]
+        in_view = lambda s: show_all or not self.current or s["id"] == self.current
         items, needs = [], []
-        for s in sessions:
+        for s in self.sessions:
             if not s.get("tabs"):
                 continue
             tabs = []
@@ -582,10 +582,12 @@ class Model:
                 if not t.get("convs"):
                     continue
                 prs = self.tab_prs(t, show_closed, show_discussed)
-                where = f"{s['name']} › {t['label']}" if show_all else t["label"]
-                needs += [(p, where) for p in prs if not p[1] and needs_reason(self.statuses.get(p[0]))]
-                tabs.append(("tab", {"label": t["label"], "session": s["name"], "where": where, "prs": prs}))
-            if tabs:
+                where = f"{s['name']} › {t['label']}"
+                target = {"sid": s["id"], "wid": t.get("id"), "where": where}
+                needs += [(p, target) for p in self.tab_prs(t, False, False) if needs_reason(self.statuses.get(p[0]))]
+                tabs.append(("tab", {"label": t["label"], "session": s["name"], "where": where, "prs": prs,
+                                     "sid": s["id"], "wid": t.get("id")}))
+            if tabs and in_view(s):
                 if show_all:
                     items.append(("session", s["name"]))
                 items += tabs
@@ -629,6 +631,17 @@ def plain(model, args):
         print(f"\n{model.unlinked} tab(s) not linked to a Claude conversation.")
     if model.error:
         print("Note:", model.error)
+
+
+def go_to_tab(sid, wid):
+    """Focus a Rex tab. Returns an error message, or None on success."""
+    if not REX or not wid:
+        return "no Rex tab id"
+    try:
+        out = subprocess.run([REX, "window", "focus", wid, "-s", sid], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    return None if out.returncode == 0 else (out.stderr.strip() or out.stdout.strip() or "rex window focus failed")
 
 
 def open_url(url):
@@ -792,7 +805,7 @@ def setup_colors():
 
 
 DOT = {"open": "●", "draft": "○", "merged": "●", "closed": "●", "unknown": "·"}
-HELP = "⏎ open · ←→ panel · J/K move tab · s sort · a all · m merged · d discussed · r refresh · v list · q quit"
+HELP = "⏎ open · g go to tab · ←→ panel · J/K move tab · s sort · a all · m merged · d discussed · r refresh · v list · q quit"
 
 
 def put(win, y, x, text, attr=0, maxw=None):
@@ -812,6 +825,7 @@ def tui_panels(stdscr, model, args):
     show_all, show_closed, show_discussed = args.all, args.closed, args.discussed
     focus, lsel, rsel, rtop, ltop = "left", 0, 0, 0, 0
     help_on, last = False, time.time()
+    flash = ["", 0.0]  # message shown in the footer until a deadline
     stdscr.timeout(1000)
 
     def keep():
@@ -824,11 +838,14 @@ def tui_panels(stdscr, model, args):
 
     def right_rows(item):
         if item[0] == "needs":
-            return [(p, where) for p, where in item[1]]
-        return [(p, None) for p in item[1]["prs"]]
+            return [(p, target) for p, target in item[1]]
+        tgt = {"sid": item[1]["sid"], "wid": item[1]["wid"], "where": item[1]["where"], "own": True}
+        return [(p, tgt) for p in item[1]["prs"]]
 
     def draw(msg=""):
         nonlocal lsel, rsel, rtop, ltop
+        if not msg and time.time() < flash[1]:
+            msg = flash[0]
         stdscr.erase()
         h, w = stdscr.getmaxyx()
         items, selectable = state()
@@ -899,9 +916,10 @@ def tui_panels(stdscr, model, args):
         elif rsel >= rtop + list_h:
             rtop = rsel - list_h + 1
         numw = max((len(r[0][0].split("#")[1]) + 1 for r in rows), default=4)
-        for y, (p, where) in enumerate(rows[rtop:rtop + list_h]):
+        for y, (p, target) in enumerate(rows[rtop:rtop + list_h]):
             i = rtop + y
             key, discussed, st = p
+            origin = target["where"] if (target and not target.get("own")) else ""
             pr = model.statuses.get(key) or {}
             label, tone = badge(pr)
             num = "#" + key.split("#")[1]
@@ -918,13 +936,22 @@ def tui_panels(stdscr, model, args):
             yy = list_top + y
             hl = curses.A_REVERSE if (i == rsel and focus == "right") else (curses.A_BOLD if i == rsel else 0)
             put(stdscr, yy, x0, DOT.get(st, "·") + " ", C.get(st, 0) | (hl & curses.A_REVERSE))
-            put(stdscr, yy, x0 + 2, f"{title:<{tw}} ", hl | (C["dim"] if discussed else 0))
+            if origin:
+                ow = min(len(origin), max(8, tw // 2))
+                otext = origin if len(origin) <= ow else origin[:ow - 1] + "…"
+                rest = tw - len(otext) - 2
+                t2 = title if len(title) <= rest else title[:max(1, rest - 1)] + "…"
+                put(stdscr, yy, x0 + 2, f"{otext}  ", hl | C["accent"])
+                put(stdscr, yy, x0 + 4 + len(otext), f"{t2:<{max(0, rest)}} ", hl)
+            else:
+                put(stdscr, yy, x0 + 2, f"{title:<{tw}} ", hl | (C["dim"] if discussed else 0))
             put(stdscr, yy, x0 + 3 + tw, f"{label:<12}", C.get(tone, 0) | (hl & curses.A_REVERSE))
             put(stdscr, yy, x0 + 3 + tw + 12, f"{num:>{numw + 1}}", C["dim"] | (hl & curses.A_REVERSE))
 
         # detail for the highlighted PR
         if rows:
-            p, where = rows[rsel]
+            p, target = rows[rsel]
+            where = target["where"] if target else ""
             pr = model.statuses.get(p[0]) or {}
             y0 = body_top + body_h - detail_h
             put(stdscr, y0, x0, "─" * rw, C["dim"])
@@ -935,7 +962,8 @@ def tui_panels(stdscr, model, args):
             reason = needs_reason(pr)
             line1 = "  ·  ".join(bits)
             line2 = "  ·  ".join(b for b in (
-                f"in {where}" if where else "", reason or "", f"updated {ago(pr.get('updatedAt'))}" if pr.get("updatedAt") else "") if b)
+                f"from {where}" if where else "", reason or "", f"updated {ago(pr.get('updatedAt'))}" if pr.get("updatedAt") else "",
+                "g go to tab" if target and target.get("wid") else "") if b)
             put(stdscr, y0 + 1, x0, line1, C["dim"], rw)
             put(stdscr, y0 + 2, x0, line2, (C["warn"] if reason else C["dim"]), rw)
 
@@ -1009,6 +1037,18 @@ def tui_panels(stdscr, model, args):
             elif rows:
                 key = rows[min(rsel, len(rows) - 1)][0][0]
                 open_url((model.statuses.get(key) or {}).get("url") or "https://github.com/" + key.replace("#", "/pull/"))
+        elif ch == ord("g"):
+            target = None
+            if focus == "right" or narrow or (selectable and items[selectable[lsel]][0] == "needs"):
+                if rows:
+                    target = rows[min(rsel, len(rows) - 1)][1]
+            elif selectable and items[selectable[lsel]][0] == "tab":
+                d = items[selectable[lsel]][1]
+                target = {"sid": d["sid"], "wid": d["wid"], "where": d["where"]}
+            if target:
+                err = go_to_tab(target["sid"], target["wid"])
+                flash[:] = [f"Couldn't switch to {target['where']}: {err}" if err else f"Switched to {target['where']}",
+                            time.time() + 4]
         elif ch == ord("a"):
             show_all, lsel, rsel, rtop, ltop = not show_all, 0, 0, 0, 0
             if show_all and not model.loaded_all:

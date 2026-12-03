@@ -23,7 +23,7 @@ If you keep many Claude Code conversations open at once, PRs pile up across tabs
 ## What it does
 
 - **One list per conversation.** The left panel lists your Rex tabs with their open PR counts. The right panel shows the selected tab's PRs.
-- **"Needs you" first.** Open PRs with changes requested, failing checks, or approval and ready to merge, gathered from every tab.
+- **"Needs you" first.** Open PRs with changes requested, failing checks, or approval and ready to merge, from every session, each labeled with the session and tab it came from. Press `g` to jump to that tab.
 - **Live status.** Open or draft, checks, and review state from GitHub, refreshed every few minutes.
 - **Your order.** Move tabs with `J`/`K`, or press `s` to sort them by open PRs.
 - **One key away.** `Alt+Cmd+P` in Rex opens it for the session you're in.
@@ -57,6 +57,7 @@ Press **Alt+Cmd+P** in any Rex session, or run `agent-prs` in a Rex tab.
 | `↑` `↓` | Move |
 | `←` `→` / `Tab` | Switch panel |
 | `Enter` | Open the PR in your browser |
+| `g` | Go to the Rex tab the PR came from |
 | `J` / `K` | Move the selected tab down / up (saved) |
 | `s` | Sort tabs by open PRs |
 | `a` | This session / all sessions |
