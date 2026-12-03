@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""End-to-end tests for agent-prs and herdr-to-rex, using a fake `rex`, a fake
+`gh` and sample Claude Code logs in a throwaway home folder. No network, no
+real Rex needed.  Run: python3 tests/run_tests.py"""
+import json
+import os
+import pty
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AGENT_PRS = os.path.join(ROOT, "bin", "agent-prs")
+HERDR = os.path.join(ROOT, "bin", "herdr-to-rex")
+
+C1 = "aaaaaaaa-1111-4111-8111-111111111111"  # opens #101 and infra#7 (via a subagent), mentions #50
+C2 = "bbbbbbbb-2222-4222-8222-222222222222"  # opens #90 (merged) and #120 (failing checks)
+C3 = "cccccccc-3333-4333-8333-333333333333"  # linked only through links.json
+S1 = "session:01aa0000-0000-7000-8000-000000000001"
+S2 = "session:01aa0000-0000-7000-8000-000000000002"
+
+FAKE_REX = textwrap.dedent(f'''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    a = sys.argv[1:]
+    log = os.path.join(os.environ["HOME"], "rex-calls.log")
+    open(log, "a").write(json.dumps(a) + "\\n")
+    def out(x): print(json.dumps(x))
+    if a[:1] == ["ls"]:
+        out({{"sessions": [{{"session_id": "{S1}", "label": "Payments"}},
+                           {{"session_id": "{S2}", "label": "Docs"}}]}})
+    elif a[:2] == ["window", "ls"]:
+        s = a[a.index("-s") + 1]
+        if s == "{S1}":
+            wins = [("window:01aa-w1", "Webhooks", "block:01aa-b1"), ("window:01aa-w2", "Refunds", "block:01aa-b2")]
+        else:
+            wins = [("window:01aa-w3", "Guides", "block:01aa-b3")]
+        out({{"session_id": s, "windows": [{{"window_id": w, "label": l,
+             "layers": [{{"blocks": [{{"block_id": b, "label": "shell"}}]}}]}} for w, l, b in wins]}})
+    elif a[:2] == ["block", "ls"]:
+        w = a[a.index("-w") + 1]
+        out([{{"block_id": w.replace("w", "b"), "label": "shell"}}])
+    elif a[:2] == ["block", "inspect"]:
+        b = a[2]
+        if b.endswith("b1"):
+            out({{"block_id": b, "resume": {{"argv": ["claude", "--resume", "{C1}"]}}}})
+        elif b.endswith("b2"):
+            out({{"block_id": b, "program": "claude --resume {C2}"}})
+        else:
+            out({{"block_id": b}})
+    elif a[:1] == ["new"]:
+        out({{"session_id": "session:new-" + a[1].replace(" ", "-")}})
+    elif a[:2] == ["window", "new"]:
+        out({{"window_id": "window:new"}})
+    elif a[:1] == ["open"]:
+        open(os.path.join(os.environ["HOME"], "opened.log"), "a").write(a[1] + "\\n")
+    ''')
+
+FAKE_GH = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, re, sys
+    q = " ".join(sys.argv[1:])
+    st = {"101": ("OPEN", False, "SUCCESS", "REVIEW_REQUIRED"), "7": ("OPEN", True, "PENDING", None),
+          "90": ("MERGED", False, "SUCCESS", "APPROVED"), "50": ("OPEN", False, "FAILURE", "CHANGES_REQUESTED"),
+          "120": ("OPEN", False, "FAILURE", None), "130": ("OPEN", False, "SUCCESS", "APPROVED")}
+    data, cur = {}, None
+    for m in re.finditer(r'(r\\d+): repository|p(\\d+): pullRequest', q):
+        if m.group(1):
+            cur = m.group(1); data[cur] = {}
+        else:
+            n = m.group(2); s = st.get(n, ("OPEN", False, "SUCCESS", None))
+            data[cur]["p" + n] = {"number": int(n), "title": "PR %s title" % n, "url": "https://github.com/o/r/pull/" + n,
+                "state": s[0], "isDraft": s[1], "reviewDecision": s[3], "headRefName": "branch-" + n,
+                "baseRefName": "main", "updatedAt": "2026-01-01T00:00:00Z",
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": s[2]}}}]}}
+    print(json.dumps({"data": data}))
+    ''')
+
+
+def tool_use(i, cmd):
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": "Bash", "input": {"command": cmd}}]}}
+
+
+def tool_result(i, text):
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": text}]}}
+
+
+def write_jsonl(path, entries):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        for e in entries:
+            f.write(json.dumps(e) + "\n")
+
+
+def setup():
+    home = tempfile.mkdtemp(prefix="agent-prs-test-")
+    bin_dir = os.path.join(home, "bin")
+    os.makedirs(bin_dir)
+    for name, body in (("rex", FAKE_REX), ("gh", FAKE_GH)):
+        p = os.path.join(bin_dir, name)
+        with open(p, "w") as f:
+            f.write(body)
+        os.chmod(p, 0o755)
+    proj = os.path.join(home, ".claude", "projects", "-Users-me-code")
+    write_jsonl(os.path.join(proj, C1 + ".jsonl"), [
+        {"type": "user", "message": {"role": "user", "content": "see https://github.com/o/r/pull/50"}},
+        tool_use("t1", "gh pr create --fill"), tool_result("t1", "https://github.com/o/r/pull/101\n"),
+    ])
+    write_jsonl(os.path.join(proj, C1, "subagents", "agent-1.jsonl"), [
+        tool_use("s1", "cd ../infra && gh pr create --draft"),
+        tool_result("s1", [{"type": "text", "text": "https://github.com/o/infra/pull/7"}]),
+    ])
+    write_jsonl(os.path.join(proj, C2 + ".jsonl"), [
+        tool_use("t2", "gh pr create"), tool_result("t2", "https://github.com/o/r/pull/90"),
+        tool_use("t3", "gh pr create"), tool_result("t3", "https://github.com/o/r/pull/120"),
+    ])
+    write_jsonl(os.path.join(proj, C3 + ".jsonl"), [
+        tool_use("t4", "gh pr create"), tool_result("t4", "https://github.com/o/r/pull/130"),
+    ])
+    cfg = os.path.join(home, ".config", "agent-prs")
+    os.makedirs(cfg)
+    with open(os.path.join(cfg, "links.json"), "w") as f:
+        json.dump({"Docs": {"Guides": C3}}, f)
+    env = dict(os.environ, HOME=home, PATH=bin_dir + os.pathsep + os.environ["PATH"],
+               XDG_CONFIG_HOME="", XDG_CACHE_HOME="", REX_BIN=os.path.join(bin_dir, "rex"))
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    env.pop("REX_SESSION", None)
+    return home, env
+
+
+def run(env, *args):
+    out = subprocess.run([sys.executable, AGENT_PRS, *args], env=env, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    return out.stdout
+
+
+PASSED = []
+
+
+def check(name, cond, detail=""):
+    if not cond:
+        print(f"FAIL  {name}\n{detail}")
+        sys.exit(1)
+    PASSED.append(name)
+    print(f"ok    {name}")
+
+
+def test_plain(env):
+    out = run(env, "--plain", "--session", "Payments")
+    check("scopes to one session", "== Payments ==" in out and "Docs" not in out, out)
+    check("opened PRs found, incl. subagent", "#101" in out and "#7 " in out, out)
+    check("tab matched from Rex block info", "Webhooks" in out and "Refunds" in out, out)
+    check("merged hidden by default", "#90" not in out, out)
+    check("discussed hidden by default", "#50" not in out, out)
+    out = run(env, "--plain", "--all", "--closed", "--discussed")
+    check("--all shows every session", "Docs" in out and "Guides" in out, out)
+    check("links.json fallback works", "#130" in out, out)
+    check("--closed and --discussed", "#90" in out and "#50" in out and "(discussed)" in out, out)
+
+
+def test_config(env, home):
+    with open(os.path.join(home, ".config", "agent-prs", "config.json"), "w") as f:
+        json.dump({"hide_repo_names": ["o/infra"]}, f)
+    out = run(env, "--plain", "--session", "Payments")
+    check("hide_repo_names hides the repo label", "[infra]" not in out and "#7 " in out, out)
+    os.remove(os.path.join(home, ".config", "agent-prs", "config.json"))
+
+
+def test_debug(env):
+    out = run(env, "--debug", "--session", "Payments")
+    check("--debug reports matches", C1 in out and "timings:" in out, out)
+
+
+def test_interactive(env, home):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.clear()
+        os.environ.update(env, TERM="xterm-256color", COLUMNS="100", LINES="20")
+        os.execvp(sys.executable, [sys.executable, AGENT_PRS, "--session", "Payments"])
+    buf = b""
+
+    def read(t=1.0):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                try:
+                    buf += os.read(fd, 65536)
+                except OSError:
+                    return
+
+    def alive():
+        return os.waitpid(pid, os.WNOHANG) == (0, 0)
+
+    read(3)
+    text = buf.decode(errors="ignore")
+    check("two-panel view draws", "Needs you" in text and "Webhooks" in text, text[-500:])
+    for key in (b"\x1b[B", b"\x1bOB", b"\x1b", b"\x1b[A"):
+        os.write(fd, key)
+        read(0.5)
+    check("arrow keys and Esc don't close it", alive())
+    # arrows above leave Webhooks selected (Needs you -> Webhooks -> Refunds -> back up)
+    os.write(fd, b"J")        # move it below Refunds
+    read(0.8)
+    prefs = json.load(open(os.path.join(home, ".config", "agent-prs", "prefs.json")))
+    check("J reorders and saves", prefs.get("tab_order", {}).get("Payments", [])[:2] == ["Refunds", "Webhooks"], prefs)
+    os.write(fd, b"\t")
+    read(0.5)
+    os.write(fd, b"\r")       # open the highlighted PR
+    read(0.8)
+    opened = open(os.path.join(home, "opened.log")).read() if os.path.exists(os.path.join(home, "opened.log")) else ""
+    check("Enter opens the PR through rex open", "github.com" in opened, opened)
+    os.write(fd, b"v")
+    read(0.8)
+    check("v switches view without quitting", alive())
+    os.write(fd, b"q")
+    read(1)
+    check("q quits", not alive())
+
+
+def test_herdr(env, home):
+    hdir = os.path.join(home, ".config", "herdr")
+    os.makedirs(hdir)
+    with open(os.path.join(hdir, "session.json"), "w") as f:
+        json.dump({"workspaces": [
+            {"custom_name": "Work", "identity_cwd": "/code", "tabs": [
+                {"custom_name": "API", "root_pane": 1, "panes": {"1": {"cwd": "/code/api", "agent_session": {"agent": "claude", "kind": "id", "value": C1}}}},
+                {"custom_name": None, "root_pane": 2, "panes": {"2": {"cwd": "/code"}}},
+            ]},
+        ]}, f)
+    out = subprocess.run([sys.executable, HERDR, "--dry-run"], env=env, capture_output=True, text=True).stdout
+    check("herdr dry run plans tabs", "API: claude --resume " + C1 in out and "Tab 2: shell" in out, out)
+    open(os.path.join(home, "rex-calls.log"), "w").close()
+    out = subprocess.run([sys.executable, HERDR], env=env, capture_output=True, text=True).stdout
+    calls = [json.loads(l) for l in open(os.path.join(home, "rex-calls.log"))]
+    check("herdr import creates session then tab",
+          calls[0][:2] == ["new", "Work"] and calls[1][:2] == ["window", "new"] and "Done." in out, (out, calls))
+    links = json.load(open(os.path.join(home, ".config", "agent-prs", "links.json")))
+    check("herdr import writes links.json", links.get("Work", {}).get("API") == C1, links)
+
+
+def main():
+    home, env = setup()
+    try:
+        test_plain(env)
+        test_config(env, home)
+        test_debug(env)
+        test_interactive(env, home)
+        test_herdr(env, home)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    print(f"\nAll {len(PASSED)} checks passed.")
+
+
+if __name__ == "__main__":
+    main()

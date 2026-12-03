@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""herdr-to-rex: recreate your herdr workspaces in Rex.
+
+Each herdr workspace becomes a Rex session with the same name, and each herdr tab
+becomes a Rex tab that resumes the same agent conversation in the same folder.
+It also writes ~/.config/agent-prs/links.json so agent-prs knows which
+conversation each tab holds.
+
+  herdr-to-rex --dry-run     show what would be created
+  herdr-to-rex               create the sessions and tabs
+  herdr-to-rex --links-only  only write links.json (e.g. after you imported by hand)
+
+Before running for real, quit the agents in herdr so the same conversation is
+not open in two places at once.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+DEFAULT_SESSION = os.path.join(HOME, ".config", "herdr", "session.json")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "agent-prs")
+
+# How each agent resumes a conversation. Claude Code is tested; the others follow
+# each tool's documented resume flag.
+RESUME = {
+    "claude": lambda sid: ["claude", "--resume", sid],
+    "codex": lambda sid: ["codex", "resume", sid],
+    "pi": lambda sid: ["pi", "--session", sid],
+    "opencode": lambda sid: ["opencode", "--session", sid],
+}
+
+
+def find_rex():
+    for cand in (os.environ.get("REX_BIN"), shutil.which("rex"),
+                 "/Applications/Rex.app/Contents/MacOS/rex"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def plan(session_file):
+    with open(session_file) as f:
+        data = json.load(f)
+    out = []
+    for ws in data.get("workspaces", []):
+        name = ws.get("custom_name") or os.path.basename(ws.get("identity_cwd") or "") or ws.get("id", "workspace")
+        tabs = ws.get("tabs", [])
+        items = []
+        for i, t in enumerate(tabs):
+            label = t.get("custom_name") or ("Main" if len(tabs) == 1 else f"Tab {i + 1}")
+            panes = t.get("panes", {})
+            pane = panes.get(str(t.get("root_pane"))) or next(iter(panes.values()), {})
+            agent = (pane.get("agent_session") or {})
+            cmd = None
+            if agent.get("kind") == "id" and agent.get("agent") in RESUME and agent.get("value"):
+                cmd = RESUME[agent["agent"]](agent["value"])
+            items.append({
+                "label": label,
+                "cwd": pane.get("cwd") or ws.get("identity_cwd") or HOME,
+                "cmd": cmd,
+                "agent": agent.get("agent"),
+                "conversation": agent.get("value") if agent.get("agent") == "claude" else None,
+                "split": len(panes) > 1,
+            })
+        if items:
+            out.append({"name": name, "tabs": items})
+    return out
+
+
+def write_links(workspaces):
+    path = os.path.join(CONFIG_DIR, "links.json")
+    try:
+        with open(path) as f:
+            links = json.load(f)
+    except (OSError, ValueError):
+        links = {}
+    count = 0
+    for ws in workspaces:
+        for t in ws["tabs"]:
+            if t["conversation"]:
+                links.setdefault(ws["name"], {})[t["label"]] = t["conversation"]
+                count += 1
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(links, f, indent=2)
+    print(f"Linked {count} tab(s) in {path}")
+
+
+def run(rex, args):
+    out = subprocess.run([rex, *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip() or out.stdout.strip() or "rex failed")
+    return out.stdout
+
+
+def session_id(output):
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return None
+    for key in ("session_id", "id"):
+        if isinstance(data.get(key), str):
+            return data[key]
+    sess = data.get("session")
+    if isinstance(sess, dict):
+        return sess.get("session_id") or sess.get("id")
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Recreate herdr workspaces as Rex sessions.")
+    ap.add_argument("--session-file", default=DEFAULT_SESSION, help="herdr session.json")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
+    ap.add_argument("--links-only", action="store_true", help="only write agent-prs links.json")
+    args = ap.parse_args()
+
+    try:
+        workspaces = plan(args.session_file)
+    except (OSError, ValueError) as e:
+        sys.exit(f"Can't read {args.session_file}: {e}")
+    if not workspaces:
+        sys.exit("No herdr workspaces found.")
+
+    for ws in workspaces:
+        print(f"{ws['name']}")
+        for t in ws["tabs"]:
+            what = " ".join(t["cmd"]) if t["cmd"] else "shell"
+            note = "  (only the first pane of a split)" if t["split"] else ""
+            print(f"  - {t['label']}: {what}  [{t['cwd']}]{note}")
+    if args.dry_run:
+        return
+    if args.links_only:
+        write_links(workspaces)
+        return
+
+    rex = find_rex()
+    if not rex:
+        sys.exit("Can't find the rex command. Add Rex's CLI to your PATH or set REX_BIN.")
+    failed = 0
+    for ws in workspaces:
+        first, rest = ws["tabs"][0], ws["tabs"][1:]
+        try:
+            new = [rex, "new", ws["name"], "-c", first["cwd"], "--window", first["label"], "--keep-open", "--json"]
+            out = run(rex, new[1:] + (["--", *first["cmd"]] if first["cmd"] else []))
+            sid = session_id(out)
+            if not sid:
+                raise RuntimeError(f"couldn't read the new session's id from: {out.strip()[:200]}")
+        except RuntimeError as e:
+            print(f"! {ws['name']}: {e}")
+            failed += 1
+            continue
+        print(f"+ {ws['name']}")
+        for t in rest:
+            try:
+                cmd = ["window", "new", "-s", sid, t["label"], "-c", t["cwd"], "--keep-open", "--focus=false", "--json"]
+                run(rex, cmd + (["--", *t["cmd"]] if t["cmd"] else []))
+            except RuntimeError as e:
+                print(f"  ! {t['label']}: {e}")
+                failed += 1
+    write_links(workspaces)
+    print("Done." if not failed else f"Finished with {failed} problem(s) above.")
+
+
+if __name__ == "__main__":
+    main()

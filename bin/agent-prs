@@ -1,0 +1,1111 @@
+#!/usr/bin/env python3
+"""agent-prs: the GitHub PRs your coding-agent conversations opened, grouped by
+Rex session and tab, with the ones that need you on top.
+
+  agent-prs            this Rex session
+  agent-prs --all      every Rex session
+  agent-prs --list     start in the single-list view instead of two panels
+  agent-prs --plain    print once and exit (no interactive screen)
+  agent-prs --debug    show what Rex reports and which conversation each tab matched
+
+Keys: up/down move, left/right switch panel, Enter opens the PR, J/K move a tab,
+s sorts tabs by open PRs, a = all sessions, m = include merged, d = include PRs a
+conversation only discussed, r = refresh, v = switch view, ? = keys, q = quit.
+
+Settings: ~/.config/agent-prs/config.json (see config.example.json).
+Tab links: ~/.config/agent-prs/links.json {"Session": {"Tab": "<conversation id>"}}
+"""
+import argparse
+import curses
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "agent-prs")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agent-prs")
+LINKS_FILE = os.path.join(CONFIG_DIR, "links.json")
+PREFS_PATH = os.path.join(CONFIG_DIR, "prefs.json")
+
+DEFAULTS = {
+    "refresh_seconds": 180,       # how often to re-check GitHub
+    "claude_dir": None,           # defaults to $CLAUDE_CONFIG_DIR or ~/.claude
+    "hide_repo_names": [],        # "owner/repo" entries whose name isn't shown on each row
+    "needs_you": {                # what puts an open PR in the "Needs you" list
+        "changes_requested": True,
+        "failing_checks": True,
+        "approved": True,
+    },
+    "default_view": "panels",     # or "list"
+}
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULTS))
+    try:
+        with open(os.path.join(CONFIG_DIR, "config.json")) as f:
+            user = json.load(f)
+    except (OSError, ValueError):
+        user = {}
+    for k, v in user.items():
+        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+            cfg[k].update(v)
+        elif k in cfg:
+            cfg[k] = v
+    return cfg
+
+
+CONFIG = load_config()
+CLAUDE_DIR = os.path.expanduser(CONFIG["claude_dir"] or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"))
+STATUS_TTL = max(30, int(CONFIG["refresh_seconds"]))
+HIDDEN_REPOS = set(CONFIG["hide_repo_names"])
+
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+PR_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)")
+
+
+# ---------------------------------------------------------------- small utils
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def pr_keys(text):
+    return {f"{o}/{r}#{n}" for o, r, n in PR_RE.findall(text or "")}
+
+
+# ---------------------------------------------------------------- Rex
+
+def find_rex():
+    for cand in (os.environ.get("REX_BIN"), shutil.which("rex"),
+                 "/Applications/Rex.app/Contents/MacOS/rex",
+                 "/Applications/Rex.app/Contents/Resources/rex",
+                 os.path.join(HOME, "Applications/Rex.app/Contents/MacOS/rex")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    hits = glob.glob("/Applications/Rex*.app/Contents/**/rex", recursive=True)
+    return hits[0] if hits else None
+
+
+REX = find_rex()
+RAW = []  # raw Rex replies, kept for --debug
+
+
+def rex_json(*args):
+    if not REX:
+        return None
+    try:
+        out = subprocess.run([REX, *args, "--json"], capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    RAW.append({"args": list(args), "rc": out.returncode, "out": out.stdout[:6000], "err": out.stderr[:500]})
+    if out.returncode != 0:
+        return None
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        # Some commands print one JSON object per line.
+        items = []
+        for line in out.stdout.splitlines():
+            try:
+                items.append(json.loads(line))
+            except ValueError:
+                pass
+        return items or None
+
+
+def as_list(x):
+    """Rex's JSON field names aren't documented, so accept a bare list or any
+    list of objects inside a wrapper object."""
+    if isinstance(x, list):
+        return [i for i in x if isinstance(i, dict)]
+    if isinstance(x, dict):
+        for k in ("sessions", "windows", "blocks", "items", "data", "results"):
+            if isinstance(x.get(k), list):
+                return as_list(x[k])
+        for v in x.values():
+            if isinstance(v, list) and v and all(isinstance(i, dict) for i in v):
+                return v
+        return [x]
+    return []
+
+
+def pick(d, *keys):
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, (str, int)) and str(v):
+            return str(v)
+    return ""
+
+
+def ident(d, kind):
+    return pick(d, "id", f"{kind}_id", "uuid", "full_id")
+
+
+def label(d):
+    return pick(d, "name", "label", "title", "custom_name")
+
+
+def rex_sessions():
+    out = []
+    for s in as_list(rex_json("ls", "--short=false")):
+        sid = ident(s, "session")
+        if sid:
+            out.append({"id": sid, "name": label(s) or sid.split(":")[-1][:8], "blob": json.dumps(s), "tabs": None})
+    return out
+
+
+def own_uuids(*objs):
+    found = set()
+    for o in objs:
+        for k in ("id", "session_id", "window_id", "block_id", "uuid", "full_id"):
+            if isinstance(o, dict) and isinstance(o.get(k), str):
+                found |= set(UUID_RE.findall(o[k]))
+    return found
+
+
+def has_transcript(uuid):
+    return bool(glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", uuid + ".jsonl")))
+
+
+def load_window(sid, i, w):
+    """One tab: its label plus everything Rex says about it, as text to search.
+    `inspect` is only asked when the cheap listing has no conversation ID in it."""
+    wid = ident(w, "window")
+    blob = [json.dumps(w)]
+    if wid:
+        blocks = as_list(rex_json("block", "ls", "-s", sid, "-w", wid, "--short=false"))
+        blob += [json.dumps(b) for b in blocks]
+        if not any(has_transcript(u) for u in set(UUID_RE.findall("".join(blob)))):
+            for b in blocks:
+                bid = ident(b, "block")
+                ins = rex_json("block", "inspect", bid, "-s", sid) if bid else None
+                if ins:
+                    blob.append(json.dumps(ins))
+    return {"id": wid, "label": label(w) or f"Tab {i + 1}", "blob": "\n".join(blob)}
+
+
+def load_tabs(sessions, progress):
+    jobs = []
+    for s in sessions:
+        windows = as_list(rex_json("window", "ls", "-s", s["id"], "--short=false"))
+        s["tabs"] = [None] * len(windows)
+        jobs += [(s, i, w) for i, w in enumerate(windows)]
+    done = 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(load_window, s["id"], i, w): (s, i) for s, i, w in jobs}
+        for fut in as_completed(futures):
+            s, i = futures[fut]
+            s["tabs"][i] = fut.result()
+            done += 1
+            progress(f"Reading Rex tabs ({done}/{len(jobs)})")
+
+
+def current_session_id(sessions, wanted):
+    if not wanted:
+        return None
+    for s in sessions:
+        sid = s["id"]
+        short = sid.split(":")[-1]
+        if wanted in (sid, short, s["name"]) or short.startswith(wanted) or wanted.endswith(short):
+            return sid
+    return None
+
+
+# ---------------------------------------------------------------- Claude Code logs
+
+def find_transcripts(cids):
+    """conversation id -> its log files (main log plus any subagent logs)."""
+    projects = os.path.join(CLAUDE_DIR, "projects")
+    idx = {}
+    for cid in cids:
+        files = glob.glob(os.path.join(projects, "*", cid + ".jsonl"))
+        if files:
+            files += glob.glob(os.path.join(projects, "*", cid, "**", "*.jsonl"), recursive=True)
+            idx[cid] = files
+    return idx
+
+
+def scan_transcript(path):
+    """PRs a transcript opened (output of `gh pr create` or a create-PR tool)
+    and PRs it only mentioned."""
+    creates, opened, mentioned = set(), set(), set()
+    try:
+        f = open(path, errors="ignore")
+    except OSError:
+        return opened, mentioned
+    with f:
+        for line in f:
+            if "github.com" not in line and "pr create" not in line and "pull_request" not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            msg = entry.get("message") if isinstance(entry, dict) else None
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, str):
+                mentioned |= pr_keys(content)
+                continue
+            if not isinstance(content, list):
+                mentioned |= pr_keys(line)
+                continue
+            for c in content:
+                if not isinstance(c, dict):
+                    continue
+                kind = c.get("type")
+                if kind == "tool_use":
+                    inp = json.dumps(c.get("input", {}))
+                    name = str(c.get("name", "")).lower()
+                    if "gh pr create" in inp or ("create" in name and "pull_request" in name):
+                        creates.add(c.get("id"))
+                    mentioned |= pr_keys(inp)
+                elif kind == "tool_result":
+                    found = pr_keys(json.dumps(c.get("content")))
+                    if c.get("tool_use_id") in creates:
+                        opened |= found
+                    else:
+                        mentioned |= found
+                else:
+                    mentioned |= pr_keys(json.dumps(c))
+    return opened, mentioned - opened
+
+
+def conversation_prs(cid, files, cache):
+    opened, mentioned = set(), set()
+    for path in files:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        sig = f"{st.st_mtime_ns}:{st.st_size}"
+        hit = cache.get(path)
+        if not hit or hit.get("sig") != sig:
+            o, m = scan_transcript(path)
+            hit = cache[path] = {"sig": sig, "opened": sorted(o), "mentioned": sorted(m)}
+        opened |= set(hit["opened"])
+        mentioned |= set(hit["mentioned"])
+    return opened, mentioned - opened
+
+
+# ---------------------------------------------------------------- GitHub
+
+FIELDS = ("number title url state isDraft headRefName baseRefName reviewDecision updatedAt "
+          "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }")
+
+
+def fetch_statuses(keys):
+    """{key: pr dict} via one batched GraphQL call per 40 PRs."""
+    gh = shutil.which("gh") or next((p for p in ("/opt/homebrew/bin/gh", "/usr/local/bin/gh") if os.path.exists(p)), None)
+    if not gh or not keys:
+        return {}, ("gh not found" if keys and not gh else "")
+    result, error = {}, ""
+    keys = sorted(keys)
+    for start in range(0, len(keys), 40):
+        chunk = keys[start:start + 40]
+        by_repo = {}
+        for k in chunk:
+            repo, num = k.split("#")
+            by_repo.setdefault(repo, []).append(int(num))
+        parts, alias = [], {}
+        for i, (repo, nums) in enumerate(sorted(by_repo.items())):
+            owner, name = repo.split("/")
+            alias[f"r{i}"] = repo
+            prs = " ".join(f"p{n}: pullRequest(number: {n}) {{ {FIELDS} }}" for n in nums)
+            parts.append(f'r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {prs} }}')
+        query = "query { " + " ".join(parts) + " }"
+        try:
+            out = subprocess.run([gh, "api", "graphql", "-f", f"query={query}"],
+                                 capture_output=True, text=True, timeout=30)
+            data = json.loads(out.stdout or "{}").get("data") or {}
+            if out.returncode != 0 and not data:
+                error = (out.stderr.strip().splitlines() or ["gh failed"])[-1]
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            error, data = str(e), {}
+        for a, repo in alias.items():
+            for pk, pr in (data.get(a) or {}).items():
+                if pr:
+                    result[f"{repo}#{pk[1:]}"] = pr
+    return result, error
+
+
+def pr_status(pr):
+    if not pr:
+        return "unknown"
+    if pr.get("state") == "OPEN":
+        return "draft" if pr.get("isDraft") else "open"
+    return (pr.get("state") or "unknown").lower()
+
+
+def checks_mark(pr):
+    try:
+        state = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"]
+    except (KeyError, IndexError, TypeError):
+        return " "
+    return {"SUCCESS": "✓", "FAILURE": "✗", "ERROR": "✗"}.get(state, "●")
+
+
+REVIEW = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested", "REVIEW_REQUIRED": "needs review"}
+
+
+def check_state(pr):
+    try:
+        return pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def badge(pr):
+    """(short label, tone) - the one thing most worth knowing about a PR."""
+    st = pr_status(pr)
+    if st in ("merged", "closed", "unknown"):
+        return st, st
+    chk, rev = check_state(pr), (pr or {}).get("reviewDecision")
+    if rev == "CHANGES_REQUESTED":
+        return "↺ changes", "warn"
+    if chk in ("FAILURE", "ERROR"):
+        return "✗ checks", "bad"
+    if chk in ("PENDING", "EXPECTED"):
+        return "● running", "dim"
+    if rev == "APPROVED":
+        return "✓ approved", "good"
+    if rev == "REVIEW_REQUIRED":
+        return "… review", "dim"
+    return ("✓ checks", "dim") if chk == "SUCCESS" else ("", "dim")
+
+
+def needs_reason(pr):
+    """Why an open PR is waiting on you, or None."""
+    if pr_status(pr) != "open":
+        return None
+    rules = CONFIG["needs_you"]
+    chk, rev = check_state(pr), pr.get("reviewDecision")
+    if rev == "CHANGES_REQUESTED" and rules.get("changes_requested"):
+        return "changes requested"
+    if chk in ("FAILURE", "ERROR") and rules.get("failing_checks"):
+        return "checks failing"
+    if rev == "APPROVED" and chk not in ("PENDING", "EXPECTED", "FAILURE", "ERROR") and rules.get("approved"):
+        return "approved, ready to merge"
+    return None
+
+
+def ago(iso):
+    if not iso:
+        return ""
+    try:
+        t = time.mktime(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S")) - time.timezone
+    except ValueError:
+        return ""
+    d = max(0, time.time() - t)
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if d >= size:
+            return f"{int(d // size)}{unit} ago"
+    return "just now"
+
+
+# ---------------------------------------------------------------- model
+
+class Model:
+    def __init__(self, session_arg):
+        self.session_arg = session_arg or os.environ.get("REX_SESSION", "")
+        self.sessions, self.statuses, self.cache = [], {}, {}
+        self.status_time, self.error, self.unlinked = 0, "", 0
+        self.current = None
+        self.loaded_all = False
+        self.tab_order = {}   # session name -> [tab labels] (manual order)
+        self.sort_busy = False
+        self.timings = []
+        self.scan_cache_path = os.path.join(CACHE_DIR, "transcripts.json")
+        self.status_cache_path = os.path.join(CACHE_DIR, "statuses.json")
+        self.cache = load_json(self.scan_cache_path, {})
+        sc = load_json(self.status_cache_path, {})
+        self.statuses, self.status_time = sc.get("prs", {}), sc.get("time", 0)
+
+    def refresh(self, force_github=False, load_all=False, progress=None):
+        say = progress or (lambda msg: None)
+        timings = self.timings = []
+        t0 = time.time()
+
+        def step(name):
+            nonlocal t0
+            timings.append((name, time.time() - t0))
+            t0 = time.time()
+
+        self.error = ""
+        if not REX:
+            self.error = "Can't find the rex command. Run this inside Rex, or set REX_BIN."
+        say("Asking Rex for sessions")
+        tree = rex_sessions()
+        if REX and not tree:
+            self.error = "Rex returned no sessions (try: agent-prs --debug)."
+        self.current = current_session_id(tree, self.session_arg)
+        self.loaded_all = load_all or not self.current
+        targets = tree if self.loaded_all else [s for s in tree if s["id"] == self.current]
+        step("rex sessions")
+        load_tabs(targets, say)
+        step(f"rex tabs ({sum(len(s['tabs']) for s in targets)})")
+
+        links = load_json(LINKS_FILE, {})
+        if not isinstance(links, dict):
+            links = {}
+        rex_ids = set()
+        for s in tree:
+            rex_ids |= own_uuids(json.loads(s["blob"]))
+        wanted = set()
+        for s in targets:
+            for t in s["tabs"]:
+                wanted |= set(UUID_RE.findall(t["blob"]))
+            wanted |= {v for v in (links.get(s["name"]) or {}).values() if isinstance(v, str)}
+        idx = find_transcripts(wanted - rex_ids)
+        step(f"find logs ({len(idx)})")
+
+        self.unlinked, all_keys = 0, set()
+        tabs = [(s, t) for s in targets for t in s["tabs"]]
+        for n, (s, t) in enumerate(tabs, 1):
+            say(f"Reading conversation logs ({n}/{len(tabs)})")
+            named = links.get(s["name"]) or {}
+            found = [u for u in dict.fromkeys(UUID_RE.findall(t["blob"])) if u in idx and u not in rex_ids]
+            if not found and named.get(t["label"]) in idx:
+                found = [named[t["label"]]]
+            t["convs"] = found
+            opened, mentioned = set(), set()
+            for cid in found:
+                o, m = conversation_prs(cid, idx[cid], self.cache)
+                opened |= o
+                mentioned |= m
+            t["opened"], t["mentioned"] = sorted(opened), sorted(mentioned - opened)
+            all_keys |= opened | mentioned
+            if not found and "agent-prs" not in t["blob"]:
+                self.unlinked += 1
+        save_json(self.scan_cache_path, self.cache)
+        self.sessions = tree
+        step("scan logs")
+
+        stale = force_github or time.time() - self.status_time > STATUS_TTL
+        ask = all_keys if stale else all_keys - set(self.statuses)
+        if ask:
+            say(f"Checking {len(ask)} PRs on GitHub")
+            fresh, err = fetch_statuses(ask)
+            self.statuses.update(fresh)
+            if err:
+                self.error = self.error or f"GitHub: {err}"
+            elif stale:
+                self.status_time = time.time()
+            save_json(self.status_cache_path, {"time": self.status_time, "prs": self.statuses})
+        step(f"github ({len(ask)} PRs)")
+
+    def rows(self, show_all, show_closed, show_discussed):
+        """List of ('session'|'tab'|'pr'|'note', payload)."""
+        out = []
+        sessions = self.sessions if (show_all or not self.current) else [s for s in self.sessions if s["id"] == self.current]
+        for s in sessions:
+            if s.get("tabs") is None:
+                continue
+            body = []
+            for t in self.ordered_tabs(s):
+                if not t.get("convs"):
+                    continue
+                keys = [(k, False) for k in t["opened"]]
+                if show_discussed:
+                    keys += [(k, True) for k in t["mentioned"]]
+                prs = []
+                for k, discussed in keys:
+                    st = pr_status(self.statuses.get(k))
+                    if show_closed or st in ("open", "draft", "unknown"):
+                        prs.append((k, discussed, st))
+                order = {"open": 0, "draft": 1, "unknown": 2, "merged": 3, "closed": 4}
+                prs.sort(key=lambda p: (p[1], order.get(p[2], 5), -int(p[0].split("#")[1])))
+                if not prs and show_all:
+                    continue
+                body.append(("tab", t["label"]))
+                if prs:
+                    body += [("pr", p) for p in prs]
+                else:
+                    body.append(("note", "no open PRs" if not show_closed else "no PRs"))
+            if body or not show_all:
+                out.append(("session", s["name"]))
+                out += body or [("note", "no tabs linked to a Claude conversation yet")]
+        return out
+
+
+    def ordered_tabs(self, s):
+        saved = self.tab_order.get(s["name"], [])
+        pos = {lbl: i for i, lbl in enumerate(saved)}
+        ordered = [t for _, t in sorted(enumerate(s["tabs"] or []),
+                                        key=lambda it: (pos.get(it[1]["label"], len(saved) + it[0]), it[0]))]
+        if self.sort_busy:
+            ordered.sort(key=lambda t: -sum(1 for p in self.tab_prs(t, False, False) if p[2] in ("open", "draft")))
+        return ordered
+
+    def tab_prs(self, t, show_closed, show_discussed):
+        keys = [(k, False) for k in t.get("opened", [])]
+        if show_discussed:
+            keys += [(k, True) for k in t.get("mentioned", [])]
+        prs = []
+        for k, discussed in keys:
+            st = pr_status(self.statuses.get(k))
+            if show_closed or st in ("open", "draft", "unknown"):
+                prs.append((k, discussed, st))
+        order = {"open": 0, "draft": 1, "unknown": 2, "merged": 3, "closed": 4}
+        prs.sort(key=lambda p: (p[1], order.get(p[2], 5), -int(p[0].split("#")[1])))
+        return prs
+
+    def panels(self, show_all, show_closed, show_discussed):
+        """Left-panel items: ('needs', [(pr, tab label)]), ('session', name),
+        ('tab', {label, session, prs})."""
+        sessions = self.sessions if (show_all or not self.current) else [s for s in self.sessions if s["id"] == self.current]
+        items, needs = [], []
+        for s in sessions:
+            if not s.get("tabs"):
+                continue
+            tabs = []
+            for t in self.ordered_tabs(s):
+                if not t.get("convs"):
+                    continue
+                prs = self.tab_prs(t, show_closed, show_discussed)
+                where = f"{s['name']} › {t['label']}" if show_all else t["label"]
+                needs += [(p, where) for p in prs if not p[1] and needs_reason(self.statuses.get(p[0]))]
+                tabs.append(("tab", {"label": t["label"], "session": s["name"], "where": where, "prs": prs}))
+            if tabs:
+                if show_all:
+                    items.append(("session", s["name"]))
+                items += tabs
+        seen, uniq = set(), []
+        for p, where in needs:
+            if p[0] not in seen:
+                seen.add(p[0])
+                uniq.append((p, where))
+        return [("needs", uniq)] + items
+
+
+# ---------------------------------------------------------------- output
+
+def pr_line(model, payload, width):
+    key, discussed, st = payload
+    pr = model.statuses.get(key) or {}
+    repo, num = key.split("#")
+    review = REVIEW.get(pr.get("reviewDecision") or "", "")
+    title = pr.get("title") or key
+    if discussed:
+        title = "(discussed) " + title
+    if repo not in HIDDEN_REPOS:
+        title += f"  [{repo.split('/')[-1]}]"
+    left = f"#{num:<6} {st:<7} {checks_mark(pr)} {review:<17} "
+    return left, title[:max(0, width - len(left) - 6)]
+
+
+def plain(model, args):
+    for kind, p in model.rows(args.all, args.closed, args.discussed):
+        if kind == "session":
+            print(f"\n== {p} ==")
+        elif kind == "tab":
+            print(f"  {p}")
+        elif kind == "note":
+            print(f"      {p}")
+        else:
+            left, title = pr_line(model, p, 200)
+            print(f"    {left}{title}")
+            print(f"           {(model.statuses.get(p[0]) or {}).get('url') or 'https://github.com/' + p[0].replace('#', '/pull/')}")
+    if model.unlinked:
+        print(f"\n{model.unlinked} tab(s) not linked to a Claude conversation.")
+    if model.error:
+        print("Note:", model.error)
+
+
+def open_url(url):
+    if REX:
+        try:
+            if subprocess.run([REX, "open", url], capture_output=True, timeout=10).returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if sys.platform == "darwin":
+        subprocess.run(["open", url])
+    else:
+        webbrowser.open(url)
+
+
+def tui(stdscr, model, args):
+    safe(curses.curs_set, 0)
+    safe(curses.use_default_colors)
+    colors = {"open": 2, "draft": 8, "merged": 5, "closed": 1, "unknown": 8}
+    for i in range(1, 9):
+        try:
+            curses.init_pair(i, i if i != 8 else 7, -1)
+        except (curses.error, ValueError):
+            pass
+    dim = curses.A_DIM
+    show_all, show_closed, show_discussed = args.all, args.closed, args.discussed
+    sel, top, last = 0, 0, time.time()
+
+    def keep():
+        args.all, args.closed, args.discussed = show_all, show_closed, show_discussed
+    stdscr.timeout(1000)
+
+    def draw(msg=""):
+        nonlocal sel, top
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        rows = model.rows(show_all, show_closed, show_discussed)
+        prs = [i for i, r in enumerate(rows) if r[0] == "pr"]
+        sel = min(sel, max(0, len(prs) - 1))
+        scope = "all sessions" if show_all or not model.current else next(
+            (s["name"] for s in model.sessions if s["id"] == model.current), "")
+        head = f" PRs · {scope}"
+        stdscr.addnstr(0, 0, head, w - 1, curses.A_BOLD)
+        keys = " a:all  m:merged  d:discussed  v:panels  r:refresh  ⏎:open  q:quit "
+        if len(head) + len(keys) < w:
+            stdscr.addnstr(0, w - len(keys) - 1, keys, len(keys), dim)
+        body_h = h - 3
+        cur = prs[sel] if prs else -1
+        if cur >= 0:
+            if cur < top:
+                top = max(0, cur - 1)
+            elif cur >= top + body_h:
+                top = cur - body_h + 1
+        for y, (kind, p) in enumerate(rows[top:top + body_h], start=2):
+            i = top + y - 2
+            try:
+                if kind == "session":
+                    stdscr.addnstr(y, 1, p, w - 2, curses.A_BOLD | curses.color_pair(4))
+                elif kind == "tab":
+                    stdscr.addnstr(y, 3, p, w - 4, curses.A_BOLD)
+                elif kind == "note":
+                    stdscr.addnstr(y, 5, p, w - 6, dim)
+                else:
+                    left, title = pr_line(model, p, w)
+                    attr = curses.A_REVERSE if i == cur else 0
+                    stdscr.addnstr(y, 5, left, w - 6, attr | curses.color_pair(colors.get(p[2], 7)))
+                    stdscr.addnstr(y, 5 + len(left), title, max(0, w - 6 - len(left)), attr | (dim if p[1] else 0))
+            except curses.error:
+                pass
+        foot = msg or model.error or (
+            f"updated {time.strftime('%H:%M', time.localtime(model.status_time))}" if model.status_time else "")
+        if model.unlinked and not msg:
+            foot += f"  ·  {model.unlinked} tab(s) not linked to a Claude conversation"
+        if not prs and not msg and not model.error:
+            foot = "No PRs to show. Press m for merged ones, d for discussed ones, a for all sessions.  " + foot
+        try:
+            stdscr.addnstr(h - 1, 1, foot, w - 2, dim)
+        except curses.error:
+            pass
+        stdscr.refresh()
+        return rows, prs
+
+    rows, prs = draw()
+    while True:
+        ch = read_key(stdscr)
+        if ch == ord("q"):
+            return None
+        if ch == ord("v"):
+            keep()
+            return "switch"
+        if ch in (curses.KEY_DOWN, ord("j")):
+            sel += 1
+        elif ch in (curses.KEY_UP, ord("k")):
+            sel = max(0, sel - 1)
+        elif ch == ord("a"):
+            show_all, sel, top = not show_all, 0, 0
+            if show_all and not model.loaded_all:
+                model.refresh(load_all=True, progress=draw)
+        elif ch == ord("m"):
+            show_closed, sel = not show_closed, 0
+        elif ch == ord("d"):
+            show_discussed, sel = not show_discussed, 0
+        elif ch in (10, 13, curses.KEY_ENTER) and prs:
+            key = rows[prs[min(sel, len(prs) - 1)]][1][0]
+            open_url((model.statuses.get(key) or {}).get("url") or "https://github.com/" + key.replace("#", "/pull/"))
+        elif ch == ord("r") or (ch == -1 and time.time() - last > STATUS_TTL):
+            model.refresh(force_github=(ch == ord("r")), load_all=show_all, progress=draw)
+            last = time.time()
+        rows, prs = draw()
+
+
+ARROWS = {"[A": curses.KEY_UP, "OA": curses.KEY_UP, "[B": curses.KEY_DOWN, "OB": curses.KEY_DOWN,
+          "[C": curses.KEY_RIGHT, "OC": curses.KEY_RIGHT, "[D": curses.KEY_LEFT, "OD": curses.KEY_LEFT,
+          "[Z": curses.KEY_BTAB, "[5~": curses.KEY_PPAGE, "[6~": curses.KEY_NPAGE}
+
+
+def read_key(scr):
+    """getch that also decodes arrow keys sent as raw escape sequences (some
+    terminals do this even with keypad mode on). A lone Esc is ignored rather
+    than quitting, so a mis-decoded key can never close the screen."""
+    ch = scr.getch()
+    if ch != 27:
+        return ch
+    scr.nodelay(True)
+    seq = ""
+    try:
+        for _ in range(6):
+            c = scr.getch()
+            if c == -1:
+                break
+            seq += chr(c)
+            if len(seq) >= 2 and (seq[-1].isalpha() or seq[-1] == "~"):
+                break
+    finally:
+        scr.nodelay(False)
+        scr.timeout(1000)
+    return ARROWS.get(seq, -2)
+
+
+def safe(fn, *a):
+    try:
+        fn(*a)
+    except curses.error:
+        pass
+
+
+def setup_colors():
+    safe(curses.curs_set, 0)
+    safe(curses.use_default_colors)
+    # 1 red, 2 green, 3 yellow, 4 blue, 5 magenta, 7 default, 8 grey
+    for i in range(1, 9):
+        try:
+            curses.init_pair(i, i if i != 8 else (8 if curses.COLORS > 8 else 7), -1)
+        except (curses.error, ValueError):
+            pass
+    return {"open": curses.color_pair(2), "draft": curses.color_pair(8) | curses.A_DIM,
+            "merged": curses.color_pair(5), "closed": curses.color_pair(1),
+            "unknown": curses.color_pair(8) | curses.A_DIM,
+            "good": curses.color_pair(2), "bad": curses.color_pair(1), "warn": curses.color_pair(3),
+            "dim": curses.A_DIM, "accent": curses.color_pair(4), "flag": curses.color_pair(3) | curses.A_BOLD}
+
+
+DOT = {"open": "●", "draft": "○", "merged": "●", "closed": "●", "unknown": "·"}
+HELP = "⏎ open · ←→ panel · J/K move tab · s sort · a all · m merged · d discussed · r refresh · v list · q quit"
+
+
+def put(win, y, x, text, attr=0, maxw=None):
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w - 1:
+        return
+    n = (w - 1 - x) if maxw is None else min(maxw, w - 1 - x)
+    if n > 0:
+        try:
+            win.addnstr(y, x, text, n, attr)
+        except curses.error:
+            pass
+
+
+def tui_panels(stdscr, model, args):
+    C = setup_colors()
+    show_all, show_closed, show_discussed = args.all, args.closed, args.discussed
+    focus, lsel, rsel, rtop, ltop = "left", 0, 0, 0, 0
+    help_on, last = False, time.time()
+    stdscr.timeout(1000)
+
+    def keep():
+        args.all, args.closed, args.discussed = show_all, show_closed, show_discussed
+
+    def state():
+        items = model.panels(show_all, show_closed, show_discussed)
+        selectable = [i for i, it in enumerate(items) if it[0] != "session"]
+        return items, selectable
+
+    def right_rows(item):
+        if item[0] == "needs":
+            return [(p, where) for p, where in item[1]]
+        return [(p, None) for p in item[1]["prs"]]
+
+    def draw(msg=""):
+        nonlocal lsel, rsel, rtop, ltop
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        items, selectable = state()
+        lsel = min(lsel, max(0, len(selectable) - 1))
+        cur = items[selectable[lsel]] if selectable else ("needs", [])
+        rows = right_rows(cur)
+        rsel = min(rsel, max(0, len(rows) - 1))
+
+        # header
+        scope = "All sessions" if show_all or not model.current else next(
+            (x["name"] for x in model.sessions if x["id"] == model.current), "")
+        n_open = sum(1 for it in items if it[0] == "tab" for p in it[1]["prs"] if p[2] == "open")
+        n_needs = len(items[0][1])
+        put(stdscr, 0, 1, scope, curses.A_BOLD)
+        summary = f"{n_open} open · {n_needs} need{'s' if n_needs == 1 else ''} you"
+        if show_closed:
+            summary += " · showing merged"
+        put(stdscr, 0, max(len(scope) + 3, w - len(summary) - 2), summary, C["dim"])
+        put(stdscr, 1, 0, "─" * (w - 1), C["dim"])
+
+        narrow = w < 64
+        lw = 0 if narrow else min(30, max(18, max((len(it[1]["label"]) for it in items if it[0] == "tab"), default=10) + 7))
+        body_top, body_h = 2, h - 4
+
+        # left panel
+        if not narrow:
+            sel_row = selectable[lsel] if selectable else 0
+            if sel_row < ltop:
+                ltop = sel_row
+            elif sel_row >= ltop + body_h:
+                ltop = sel_row - body_h + 1
+            for y, i in enumerate(range(ltop, min(len(items), ltop + body_h))):
+                kind, data = items[i]
+                yy = body_top + y
+                active = selectable and i == selectable[lsel]
+                hl = curses.A_REVERSE if active and focus == "left" else (curses.A_BOLD if active else 0)
+                if kind == "session":
+                    put(stdscr, yy, 1, data, C["accent"] | curses.A_BOLD, lw - 2)
+                    continue
+                if kind == "needs":
+                    name, count, attr = "⚑ Needs you", len(data), C["flag"]
+                else:
+                    name, attr = data["label"], 0
+                    count = sum(1 for p in data["prs"] if p[2] in ("open", "draft")) if not show_closed else len(data["prs"])
+                indent = 3 if (kind == "tab" and show_all) else 1
+                cnt = str(count) if count else "–"
+                label_w = lw - indent - len(cnt) - 3
+                text = name if len(name) <= label_w else name[:label_w - 1] + "…"
+                put(stdscr, yy, indent, f"{text:<{label_w}} {cnt:>{len(cnt)}} ", hl | attr | (C["dim"] if not count and kind == "tab" else 0), lw - indent)
+            for y in range(body_h):
+                put(stdscr, body_top + y, lw, "│", C["dim"])
+
+        # right panel
+        x0 = lw + 2 if not narrow else 1
+        rw = w - x0 - 1
+        title_label = "Needs you" if cur[0] == "needs" else cur[1]["label"]
+        if narrow:
+            put(stdscr, body_top, x0, f"‹ {title_label} ›", curses.A_BOLD)
+        list_top = body_top + (1 if narrow else 0)
+        detail_h = 3 if rows else 0
+        list_h = body_h - detail_h - (1 if narrow else 0)
+        if not rows:
+            empty = ("Nothing needs you right now." if cur[0] == "needs" else
+                     "No PRs here." if show_closed else "No open PRs. Press m to include merged ones.")
+            put(stdscr, list_top + 1, x0 + 1, empty, C["dim"])
+        if rsel < rtop:
+            rtop = rsel
+        elif rsel >= rtop + list_h:
+            rtop = rsel - list_h + 1
+        numw = max((len(r[0][0].split("#")[1]) + 1 for r in rows), default=4)
+        for y, (p, where) in enumerate(rows[rtop:rtop + list_h]):
+            i = rtop + y
+            key, discussed, st = p
+            pr = model.statuses.get(key) or {}
+            label, tone = badge(pr)
+            num = "#" + key.split("#")[1]
+            repo = key.split("#")[0]
+            title = pr.get("title") or key
+            if repo not in HIDDEN_REPOS:
+                title += f" · {repo.split('/')[-1]}"
+            if discussed:
+                title = "(discussed) " + title
+            right_w = 13 + numw
+            tw = max(4, rw - 3 - right_w)
+            if len(title) > tw:
+                title = title[:tw - 1] + "…"
+            yy = list_top + y
+            hl = curses.A_REVERSE if (i == rsel and focus == "right") else (curses.A_BOLD if i == rsel else 0)
+            put(stdscr, yy, x0, DOT.get(st, "·") + " ", C.get(st, 0) | (hl & curses.A_REVERSE))
+            put(stdscr, yy, x0 + 2, f"{title:<{tw}} ", hl | (C["dim"] if discussed else 0))
+            put(stdscr, yy, x0 + 3 + tw, f"{label:<12}", C.get(tone, 0) | (hl & curses.A_REVERSE))
+            put(stdscr, yy, x0 + 3 + tw + 12, f"{num:>{numw + 1}}", C["dim"] | (hl & curses.A_REVERSE))
+
+        # detail for the highlighted PR
+        if rows:
+            p, where = rows[rsel]
+            pr = model.statuses.get(p[0]) or {}
+            y0 = body_top + body_h - detail_h
+            put(stdscr, y0, x0, "─" * rw, C["dim"])
+            branch = pr.get("headRefName") or ""
+            if branch and pr.get("baseRefName") and pr.get("baseRefName") not in ("main", "master"):
+                branch += f" → {pr['baseRefName']}"
+            bits = [b for b in (branch, p[0].split("#")[0].split("/")[-1]) if b]
+            reason = needs_reason(pr)
+            line1 = "  ·  ".join(bits)
+            line2 = "  ·  ".join(b for b in (
+                f"in {where}" if where else "", reason or "", f"updated {ago(pr.get('updatedAt'))}" if pr.get("updatedAt") else "") if b)
+            put(stdscr, y0 + 1, x0, line1, C["dim"], rw)
+            put(stdscr, y0 + 2, x0, line2, (C["warn"] if reason else C["dim"]), rw)
+
+        # footer
+        if msg:
+            foot, attr = msg, C["dim"]
+        elif model.error:
+            foot, attr = model.error, C["bad"]
+        elif help_on:
+            foot, attr = HELP, C["dim"]
+        else:
+            upd = f"updated {ago(time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(model.status_time)))}" if model.status_time else ""
+            foot = "  ·  ".join(b for b in (upd, f"{model.unlinked} unlinked tab(s)" if model.unlinked else "", "? keys") if b)
+            attr = C["dim"]
+        put(stdscr, h - 1, 1, foot, attr)
+        stdscr.refresh()
+        return items, selectable, rows
+
+    items, selectable, rows = draw()
+    while True:
+        ch = read_key(stdscr)
+        h, w = stdscr.getmaxyx()
+        narrow = w < 64
+        if ch == ord("q"):
+            return None
+        if ch == ord("v"):
+            keep()
+            return "switch"
+        if ch == ord("?"):
+            help_on = not help_on
+        elif ch == ord("s"):
+            model.sort_busy = not model.sort_busy
+            lsel = rsel = rtop = 0
+            save_prefs(model)
+        elif ch in (ord("J"), ord("K")) and selectable and items[selectable[lsel]][0] == "tab":
+            step = 1 if ch == ord("J") else -1
+            if model.sort_busy:
+                items, selectable, rows = draw("Sorted by open PRs. Press s to go back to your own order, then move tabs.")
+                continue
+            cur = items[selectable[lsel]][1]
+            sib = [it[1]["label"] for it in items if it[0] == "tab" and it[1]["session"] == cur["session"]]
+            # keep tabs not shown (not linked) at the end of the saved order
+            sess = next((x for x in model.sessions if x["name"] == cur["session"]), None)
+            rest = [t["label"] for t in (sess or {}).get("tabs") or [] if t["label"] not in sib]
+            i = sib.index(cur["label"])
+            j = i + step
+            if 0 <= j < len(sib):
+                sib[i], sib[j] = sib[j], sib[i]
+                model.tab_order[cur["session"]] = sib + rest
+                lsel += step
+                save_prefs(model)
+        elif ch in (9, curses.KEY_RIGHT, ord("l"), curses.KEY_LEFT, ord("h"), curses.KEY_BTAB):
+            if narrow:
+                step = -1 if ch in (curses.KEY_LEFT, ord("h"), curses.KEY_BTAB) else 1
+                lsel, rsel, rtop = (lsel + step) % max(1, len(selectable)), 0, 0
+            elif ch in (curses.KEY_RIGHT, ord("l")):
+                focus = "right"
+            elif ch in (curses.KEY_LEFT, ord("h")):
+                focus = "left"
+            else:
+                focus = "right" if focus == "left" else "left"
+        elif ch in (curses.KEY_DOWN, ord("j"), curses.KEY_UP, ord("k")):
+            step = 1 if ch in (curses.KEY_DOWN, ord("j")) else -1
+            if focus == "left" and not narrow:
+                lsel, rsel, rtop = max(0, min(len(selectable) - 1, lsel + step)), 0, 0
+            else:
+                rsel = max(0, rsel + step)
+        elif ch in (10, 13, curses.KEY_ENTER):
+            if focus == "left" and not narrow:
+                focus = "right"
+            elif rows:
+                key = rows[min(rsel, len(rows) - 1)][0][0]
+                open_url((model.statuses.get(key) or {}).get("url") or "https://github.com/" + key.replace("#", "/pull/"))
+        elif ch == ord("a"):
+            show_all, lsel, rsel, rtop, ltop = not show_all, 0, 0, 0, 0
+            if show_all and not model.loaded_all:
+                model.refresh(load_all=True, progress=draw)
+        elif ch == ord("m"):
+            show_closed, rsel, rtop = not show_closed, 0, 0
+        elif ch == ord("d"):
+            show_discussed, rsel, rtop = not show_discussed, 0, 0
+        elif ch == ord("r") or (ch == -1 and time.time() - last > STATUS_TTL):
+            model.refresh(force_github=(ch == ord("r")), load_all=show_all, progress=draw)
+            last = time.time()
+        items, selectable, rows = draw()
+
+
+
+
+def save_prefs(model, **extra):
+    prefs = load_json(PREFS_PATH, {})
+    prefs.update({"tab_order": model.tab_order, "sort_busy": model.sort_busy}, **extra)
+    save_json(PREFS_PATH, prefs)
+
+
+def run_ui(stdscr, model, args):
+    prefs_path = PREFS_PATH
+    prefs = load_json(prefs_path, {})
+    model.tab_order = prefs.get("tab_order", {}) if isinstance(prefs.get("tab_order"), dict) else {}
+    model.sort_busy = bool(prefs.get("sort_busy"))
+    view = "list" if args.list else prefs.get("view", CONFIG["default_view"])
+    while True:
+        result = (tui_panels if view == "panels" else tui)(stdscr, model, args)
+        if result != "switch":
+            return
+        view = "list" if view == "panels" else "panels"
+        save_prefs(model, view=view)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--all", action="store_true", help="every Rex session, not just this one")
+    ap.add_argument("--session", help="Rex session id or name (default: the one this runs in)")
+    ap.add_argument("--closed", action="store_true", help="include merged and closed PRs")
+    ap.add_argument("--discussed", action="store_true", help="include PRs a conversation only mentioned")
+    ap.add_argument("--plain", action="store_true", help="print once and exit")
+    ap.add_argument("--list", action="store_true", help="start in the single-list view")
+    ap.add_argument("--debug", action="store_true", help="show what Rex reports")
+    args = ap.parse_args()
+
+    model = Model(args.session)
+    def progress(msg):
+        sys.stderr.write("\r\033[K" + msg + "…")
+        sys.stderr.flush()
+
+    if args.debug:
+        model.refresh(load_all=args.all, progress=progress)
+        sys.stderr.write("\r\033[K")
+        print("timings:", ", ".join(f"{n} {t:.1f}s" for n, t in model.timings))
+        print("rex:", REX, "\nclaude dir:", CLAUDE_DIR, "\ncurrent session:", model.current)
+        for s in model.sessions:
+            print(f"\nsession {s['name']} ({s['id']})")
+            for t in s["tabs"] or []:
+                print(f"  tab {t['label']!r}: conversations {t.get('convs')}, opened {len(t.get('opened', []))} PRs")
+        print("\nREX_SESSION:", os.environ.get("REX_SESSION"))
+        inspects = [r for r in RAW if r["args"][:2] == ["block", "inspect"]]
+        print(f"\nblock inspect replies ({len(inspects)}), first one:")
+        for r in inspects[:1]:
+            print(json.dumps(r, indent=1))
+        return
+    if args.plain or not sys.stdout.isatty():
+        model.refresh(load_all=args.all, progress=progress if sys.stderr.isatty() else None)
+        if sys.stderr.isatty():
+            sys.stderr.write("\r\033[K")
+        plain(model, args)
+        return
+    model.refresh(load_all=args.all, progress=progress)
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.setupterm()
+    except curses.error:
+        # e.g. TERM=xterm-ghostty without its terminfo installed
+        os.environ["TERM"] = "xterm-256color"
+    try:
+        curses.wrapper(run_ui, model, args)
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        import traceback
+        log = os.path.join(CACHE_DIR, "error.log")
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(log, "a") as f:
+            f.write(time.strftime("\n--- %Y-%m-%d %H:%M:%S\n") + traceback.format_exc())
+        traceback.print_exc()
+        print(f"\nagent-prs crashed (details saved to {log}). Press Enter to close.")
+        try:
+            input()
+        except EOFError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+{
+  "refresh_seconds": 180,
+  "claude_dir": null,
+  "hide_repo_names": [],
+  "needs_you": {
+    "changes_requested": true,
+    "failing_checks": true,
+    "approved": true
+  },
+  "default_view": "panels"
+}
