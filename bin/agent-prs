@@ -33,6 +33,7 @@ HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "agent-prs")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agent-prs")
 LINKS_FILE = os.path.join(CONFIG_DIR, "links.json")
+BLOCKS_FILE = os.path.join(CONFIG_DIR, "blocks.json")  # written by agent-prs-hook
 PREFS_PATH = os.path.join(CONFIG_DIR, "prefs.json")
 
 DEFAULTS = {
@@ -518,10 +519,21 @@ class Model:
         rex_ids = set()
         for s in tree:
             rex_ids |= own_uuids(json.loads(s["blob"]))
+        # Conversations the Claude Code hook saw in each tab's terminal.
+        blocks = load_json(BLOCKS_FILE, {})
+        if not isinstance(blocks, dict):
+            blocks = {}
+        for s in targets:
+            for t in s["tabs"]:
+                t["hooked"] = []
+                for bid, entry in blocks.items():
+                    tail = str(bid).split(":")[-1]
+                    if tail and tail in t["blob"] and isinstance(entry, dict):
+                        t["hooked"] += [c for c in entry.get("conversations", []) if isinstance(c, str)]
         wanted = set()
         for s in targets:
             for t in s["tabs"]:
-                wanted |= set(UUID_RE.findall(t["blob"]))
+                wanted |= set(UUID_RE.findall(t["blob"])) | set(t["hooked"])
             wanted |= {v for v in (links.get(s["name"]) or {}).values() if isinstance(v, str)}
         idx = find_transcripts(wanted - rex_ids)
         step(f"find logs ({len(idx)})")
@@ -531,7 +543,7 @@ class Model:
         for n, (s, t) in enumerate(tabs, 1):
             say(f"Reading conversation logs ({n}/{len(tabs)})")
             named = links.get(s["name"]) or {}
-            found = [u for u in dict.fromkeys(UUID_RE.findall(t["blob"])) if u in idx and u not in rex_ids]
+            found = [u for u in dict.fromkeys(t["hooked"] + UUID_RE.findall(t["blob"])) if u in idx and u not in rex_ids]
             if not found and named.get(t["label"]) in idx:
                 found = [named[t["label"]]]
             t["convs"] = found

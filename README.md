@@ -44,11 +44,14 @@ A review comment counts as waiting on you when its thread isn't resolved or outd
 ```sh
 git clone https://github.com/kushkhamesra/agent-pr-mapping.git
 cd agent-pr-mapping
-./install.sh --rex      # installs to ~/.local/bin and adds the Alt+Cmd+P shortcut
+./install.sh --rex --hook
 rex config reload
 ```
 
-Leave out `--rex` if you'd rather add the shortcut yourself. It's in [`rex/init.lua`](rex/init.lua).
+- `--rex` adds the **Alt+Cmd+P** shortcut to `~/.config/rex/init.lua`. Leave it out to add the shortcut yourself. It's in [`rex/init.lua`](rex/init.lua).
+- `--hook` adds a Claude Code hook to `~/.claude/settings.json` that links each Rex tab to the conversation running in it (see below). It keeps your other settings and saves a backup first.
+
+Turn on **Remote Control** in Rex Settings › General so `g` can switch tabs.
 
 ## Use
 
@@ -82,13 +85,17 @@ If `g` doesn't take you to the right tab, run with `AGENT_PRS_DEBUG=1 agent-prs`
 
 ## How tabs are matched to conversations
 
-`agent-prs` searches what Rex reports about each tab for a conversation ID (for example, a tab running `claude --resume <id>`). When Rex doesn't report one, it falls back to `~/.config/agent-prs/links.json`:
+With the hook installed, each time Claude Code starts, resumes, clears or compacts a conversation inside Rex, the hook records the conversation's ID against that terminal (Rex sets `$REX_BLOCK` in each one) in `~/.config/agent-prs/blocks.json`. A tab then shows the PRs of every conversation that ran in it, including ones from before a `/clear`.
+
+Conversations that were already open when you installed the hook are linked the next time they start or resume. Until then, `agent-prs` also looks for a conversation ID in what Rex reports about a tab (for example a tab running `claude --resume <id>`), and finally in `~/.config/agent-prs/links.json`:
 
 ```json
 { "Session name": { "Tab name": "<Claude Code conversation id>" } }
 ```
 
-You'll find a conversation's ID as the log file name under `~/.claude/projects/`. `agent-prs --debug` shows which tabs matched.
+A conversation's ID is its log file's name under `~/.claude/projects/`. `agent-prs --debug` shows which tabs matched.
+
+The hook prints nothing and always exits successfully, so it can't affect Claude. To remove it, delete its entry under `hooks.SessionStart` in `~/.claude/settings.json`.
 
 ## Moving from herdr
 
@@ -117,7 +124,7 @@ Your tab order and last view are saved in `~/.config/agent-prs/prefs.json`.
 
 ## Privacy
 
-Everything runs on your machine. `agent-prs` reads your local conversation logs and asks GitHub, through your own `gh` login, about the PRs it finds. It sends nothing anywhere else. A cache of the PR links and statuses it found is kept in `~/.cache/agent-prs/`.
+Everything runs on your machine. `agent-prs` reads your local conversation logs and asks GitHub, through your own `gh` login, about the PRs it finds, and sends nothing anywhere else. The hook only writes conversation IDs to a local file. A cache of the PR links and statuses it found is kept in `~/.cache/agent-prs/`.
 
 ## Development
 
@@ -131,7 +138,6 @@ The tests use a fake `rex`, a fake `gh` and sample logs, so they need neither in
 
 - Codex, OpenCode and Pi conversation logs
 - A narrow sidebar mode to keep beside an agent tab
-- Matching new Rex tabs to conversations automatically, without `links.json`
 
 ## License
 

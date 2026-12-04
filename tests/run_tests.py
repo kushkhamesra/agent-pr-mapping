@@ -16,6 +16,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENT_PRS = os.path.join(ROOT, "bin", "agent-prs")
 HERDR = os.path.join(ROOT, "bin", "herdr-to-rex")
+HOOK = os.path.join(ROOT, "bin", "agent-prs-hook")
 
 C1 = "aaaaaaaa-1111-4111-8111-111111111111"  # opens #101 and infra#7 (via a subagent), mentions #50
 C2 = "bbbbbbbb-2222-4222-8222-222222222222"  # opens #90 (merged) and #120 (failing checks)
@@ -149,7 +150,7 @@ def setup():
     write_jsonl(os.path.join(proj, C2 + ".jsonl"), [
         tool_use("t2", "gh pr create"), tool_result("t2", "https://github.com/o/r/pull/90"),
         tool_use("t3", "gh pr create"), tool_result("t3", "https://github.com/o/r/pull/120"),
-        # created with output hidden, then confirmed with `gh pr view` (how #21564 happened)
+        # created with output hidden, then confirmed with `gh pr view`
         tool_use("t5", "gh pr create --draft >/dev/null"), tool_result("t5", ""),
         tool_use("t6", "gh pr view my-branch --json url"), tool_result("t6", "140 https://github.com/o/r/pull/140"),
         {"type": "pr-link", "prUrl": "https://github.com/o/r/pull/140"},
@@ -412,6 +413,54 @@ def test_wide_layout_and_block_detection(env, home):
     check("status sits right after the title on wide screens", bool(m), plain[-600:])
 
 
+def test_hook_links_new_tabs(env, home):
+    def hook(block, sid, extra=None):
+        e = dict(env, **(extra or {}))
+        if block:
+            e["REX_BLOCK"] = block
+        else:
+            e.pop("REX_BLOCK", None)
+        return subprocess.run([sys.executable, HOOK], env=e, capture_output=True, text=True,
+                              input=json.dumps({"session_id": sid, "cwd": "/code", "hook_event_name": "SessionStart",
+                                                "source": "startup"}))
+    blocks = os.path.join(home, ".config", "agent-prs", "blocks.json")
+    r = hook(None, C1)
+    check("hook does nothing outside Rex", r.returncode == 0 and not os.path.exists(blocks))
+    r = hook("block:01aa-b9", C1)
+    check("hook prints nothing (its output would go into Claude's context)", r.returncode == 0 and r.stdout == "" and r.stderr == "", r)
+    hook("block:01aa-b9", C2)      # e.g. after /clear in the same tab
+    data = json.load(open(blocks))
+    check("hook remembers each conversation a tab ran", data["block:01aa-b9"]["conversations"] == [C1, C2], data)
+    r = subprocess.run([sys.executable, HOOK], env=dict(env, REX_BLOCK="block:x"), input="not json",
+                       capture_output=True, text=True)
+    check("hook never fails Claude's startup", r.returncode == 0 and r.stdout == "")
+    out = run(env, "--plain", "--all", "--closed")
+    check("a tab with no link shows its PRs once the hook saw it", "== Overview ==" in out and "zsh" in out
+          and "#101" in out.split("== Overview ==")[1] and "#120" in out.split("== Overview ==")[1], out)
+
+
+def test_install_hook(home):
+    h = os.path.join(home, "install-home")
+    os.makedirs(os.path.join(h, ".claude"))
+    settings = os.path.join(h, ".claude", "settings.json")
+    existing = {"model": "opus", "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]}],
+                                           "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}}
+    json.dump(existing, open(settings, "w"))
+    e = dict(os.environ, HOME=h, XDG_CONFIG_HOME="", PATH="/usr/bin:/bin")
+    e.pop("CLAUDE_CONFIG_DIR", None)
+    for _ in range(2):
+        out = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--hook"], env=e, capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+    data = json.load(open(settings))
+    starts = data["hooks"]["SessionStart"]
+    ours = [g for g in starts if any(x.get("command", "").endswith("/agent-prs-hook") for x in g["hooks"])]
+    check("install --hook adds the hook once", len(ours) == 1, starts)
+    check("install --hook keeps your other settings and hooks",
+          data["model"] == "opus" and starts[0]["hooks"][0]["command"] == "echo hi" and "Stop" in data["hooks"], data)
+    check("install --hook backs up settings first", os.path.exists(settings + ".bak-agent-prs"))
+    check("install puts the hook on disk", os.access(os.path.join(h, ".local", "bin", "agent-prs-hook"), os.X_OK))
+
+
 def test_herdr(env, home):
     hdir = os.path.join(home, ".config", "herdr")
     os.makedirs(hdir)
@@ -446,6 +495,8 @@ def main():
         test_needs_you_and_go_to(env, home)
         test_wide_layout_and_block_detection(env, home)
         test_refresh_does_not_freeze(env, home)
+        test_hook_links_new_tabs(env, home)
+        test_install_hook(home)
         test_herdr(env, home)
     finally:
         shutil.rmtree(home, ignore_errors=True)

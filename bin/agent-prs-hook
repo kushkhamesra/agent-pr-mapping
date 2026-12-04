@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Claude Code SessionStart hook for agent-prs.
+
+Records which Claude Code conversation is running in which Rex terminal, so
+agent-prs can link every tab to its conversation without links.json. Rex sets
+$REX_BLOCK in each terminal; Claude Code passes the conversation's session_id
+on stdin. Outside Rex it does nothing.
+
+It must print nothing: Claude Code adds a SessionStart hook's output to the
+conversation. It always exits 0 so it can never get in Claude's way.
+Install with: ./install.sh --hook
+"""
+import json
+import os
+import sys
+import time
+
+MAX_PER_TAB = 20  # conversations remembered per terminal (e.g. across /clear)
+
+
+def main():
+    block = os.environ.get("REX_BLOCK", "").strip()
+    if not block:
+        return
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    sid = data.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return
+    home = os.path.expanduser("~")
+    cfg = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "agent-prs")
+    path = os.path.join(cfg, "blocks.json")
+    os.makedirs(cfg, exist_ok=True)
+    lock = open(path + ".lock", "w")
+    try:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        pass
+    try:
+        try:
+            with open(path) as f:
+                blocks = json.load(f)
+            if not isinstance(blocks, dict):
+                blocks = {}
+        except (OSError, ValueError):
+            blocks = {}
+        entry = blocks.get(block) if isinstance(blocks.get(block), dict) else {}
+        convs = [c for c in entry.get("conversations", []) if c != sid] + [sid]
+        blocks[block] = {
+            "conversations": convs[-MAX_PER_TAB:],
+            "session": os.environ.get("REX_SESSION", ""),
+            "cwd": data.get("cwd", ""),
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(blocks, f, indent=1)
+        os.replace(tmp, path)
+    finally:
+        lock.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)
