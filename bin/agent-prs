@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -487,23 +488,23 @@ class Model:
             timings.append((name, time.time() - t0))
             t0 = time.time()
 
-        self.error = ""
+        error = ""
         if not REX:
-            self.error = "Can't find the rex command. Run this inside Rex, or set REX_BIN."
+            error = "Can't find the rex command. Run this inside Rex, or set REX_BIN."
         say("Asking Rex for sessions")
         tree = rex_sessions()
         if REX and not tree:
-            self.error = "Rex returned no sessions (try: agent-prs --debug)."
-        self.current = (current_session_id(tree, self.session_arg)
+            error = "Rex returned no sessions (try: agent-prs --debug)."
+        current = (current_session_id(tree, self.session_arg)
                         or current_session_id(tree, os.environ.get("REX_SESSION", "")))
         block = os.environ.get("REX_BLOCK", "").split(":")[-1]
-        if not self.current and block:
+        if not current and block:
             for s in tree:
                 for w in as_list(rex_json("window", "ls", "-s", s["id"], "--short=false")):
                     if block in json.dumps(w):
-                        self.current = s["id"]
+                        current = s["id"]
                         break
-                if self.current:
+                if current:
                     break
         self.loaded_all = True  # "Needs you" covers every session, so always read them all
         targets = tree
@@ -525,7 +526,7 @@ class Model:
         idx = find_transcripts(wanted - rex_ids)
         step(f"find logs ({len(idx)})")
 
-        self.unlinked, all_keys = 0, set()
+        unlinked, all_keys = 0, set()
         tabs = [(s, t) for s in targets for t in s["tabs"]]
         for n, (s, t) in enumerate(tabs, 1):
             say(f"Reading conversation logs ({n}/{len(tabs)})")
@@ -544,39 +545,59 @@ class Model:
             t["linked"] = sorted(linked - opened)
             all_keys |= opened | mentioned | linked
             if not found and "agent-prs" not in t["blob"]:
-                self.unlinked += 1
+                unlinked += 1
         save_json(self.scan_cache_path, self.cache)
-        self.sessions = tree
         # Opened from a session with no agent conversations (e.g. an "Overview"
         # session): show every session instead of an empty one.
-        here = next((x for x in tree if x["id"] == self.current), None)
+        here = next((x for x in tree if x["id"] == current), None)
         if here and not any(t.get("convs") for t in here.get("tabs") or []):
-            self.current = None
+            current = None
         step("scan logs")
 
         stale = force_github or time.time() - self.status_time > STATUS_TTL
-        # entries cached before author was fetched count as missing
-        known = {k for k, v in self.statuses.items() if isinstance(v, dict) and "author" in v and "reviewThreads" in v}
-        ask = all_keys if stale else all_keys - known
+
+        def fetch_needed(k):
+            # Merged PRs never change, closed ones rarely (re-checked on r),
+            # open ones on the refresh timer. Entries cached before a field
+            # was added are fetched again once.
+            v = self.statuses.get(k)
+            if not (isinstance(v, dict) and "author" in v and "reviewThreads" in v):
+                return True
+            state = v.get("state")
+            if state == "MERGED":
+                return False
+            if state == "CLOSED":
+                return force_github
+            return stale
+
+        ask = {k for k in all_keys if fetch_needed(k)}
+        statuses = self.statuses
         if ask:
             say(f"Checking {len(ask)} PRs on GitHub")
             fresh, err, viewer = fetch_statuses(ask)
-            self.statuses.update(fresh)
+            statuses = dict(self.statuses)
+            statuses.update(fresh)
             self.viewer = viewer or self.viewer
             VIEWER["login"] = self.viewer
             if err:
-                self.error = self.error or f"GitHub: {err}"
+                error = error or f"GitHub: {err}"
             elif stale:
                 self.status_time = time.time()
-            save_json(self.status_cache_path, {"time": self.status_time, "prs": self.statuses, "viewer": self.viewer})
+            save_json(self.status_cache_path, {"time": self.status_time, "prs": statuses, "viewer": self.viewer})
+        elif stale:
+            self.status_time = time.time()
         # A PR Claude Code linked to the conversation counts as opened there
         # when you wrote it (covers PRs created without `gh pr create` output).
         for s in targets:
             for t in s["tabs"]:
                 mine = {k for k in t.get("linked", [])
-                        if self.viewer and ((self.statuses.get(k) or {}).get("author") or {}).get("login") == self.viewer}
+                        if self.viewer and ((statuses.get(k) or {}).get("author") or {}).get("login") == self.viewer}
                 t["opened"] = sorted(set(t["opened"]) | mine)
                 t["mentioned"] = sorted((set(t["mentioned"]) | set(t.get("linked", []))) - set(t["opened"]))
+        # Swap everything in at once, so a screen drawing meanwhile never sees
+        # a half-built state.
+        self.statuses, self.sessions, self.current = statuses, tree, current
+        self.unlinked, self.error = unlinked, error
         step(f"github ({len(ask)} PRs)")
 
     def rows(self, show_all, show_closed, show_discussed):
@@ -830,6 +851,7 @@ def tui(stdscr, model, args):
         nonlocal sel, top
         stdscr.erase()
         h, w = stdscr.getmaxyx()
+        msg = msg or bg_msg()
         rows = model.rows(show_all, show_closed, show_discussed)
         prs = [i for i, r in enumerate(rows) if r[0] == "pr"]
         sel = min(sel, max(0, len(prs) - 1))
@@ -890,8 +912,6 @@ def tui(stdscr, model, args):
             sel = max(0, sel - 1)
         elif ch == ord("a"):
             show_all, sel, top = not show_all, 0, 0
-            if show_all and not model.loaded_all:
-                model.refresh(load_all=True, progress=draw)
         elif ch == ord("m"):
             show_closed, sel = not show_closed, 0
         elif ch == ord("d"):
@@ -900,7 +920,7 @@ def tui(stdscr, model, args):
             key = rows[prs[min(sel, len(prs) - 1)]][1][0]
             open_url((model.statuses.get(key) or {}).get("url") or "https://github.com/" + key.replace("#", "/pull/"))
         elif ch == ord("r") or (ch == -1 and time.time() - last > STATUS_TTL):
-            model.refresh(force_github=(ch == ord("r")), load_all=show_all, progress=draw)
+            BG["r"].start(force_github=(ch == ord("r")), load_all=show_all)
             last = time.time()
         rows, prs = draw()
 
@@ -931,6 +951,45 @@ def read_key(scr):
         scr.nodelay(False)
         scr.timeout(1000)
     return ARROWS.get(seq, -2)
+
+
+class Refresher:
+    """Runs model.refresh in a background thread so the screen keeps
+    responding. Progress text is kept for the footer."""
+
+    def __init__(self, model):
+        self.model, self.thread, self.msg = model, None, ""
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, **kw):
+        if self.running():
+            return False
+
+        def work():
+            try:
+                self.model.refresh(progress=self.set_msg, **kw)
+            except Exception as e:  # keep the screen alive; show the problem
+                self.model.error = f"refresh failed: {e}"
+            finally:
+                self.msg = ""
+
+        self.msg = "Refreshing"
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+        return True
+
+    def set_msg(self, msg):
+        self.msg = msg
+
+
+BG = {"r": None}
+
+
+def bg_msg():
+    r = BG["r"]
+    return (r.msg or "Refreshing") + "…" if r and r.running() else ""
 
 
 def safe(fn, *a):
@@ -999,6 +1058,7 @@ def tui_panels(stdscr, model, args):
         nonlocal lsel, rsel, rtop, ltop
         if not msg and time.time() < flash[1]:
             msg = flash[0]
+        msg = msg or bg_msg()
         stdscr.erase()
         h, w = stdscr.getmaxyx()
         items, selectable = state()
@@ -1216,14 +1276,12 @@ def tui_panels(stdscr, model, args):
                             time.time() + 4]
         elif ch == ord("a"):
             show_all, lsel, rsel, rtop, ltop = not show_all, 0, 0, 0, 0
-            if show_all and not model.loaded_all:
-                model.refresh(load_all=True, progress=draw)
         elif ch == ord("m"):
             show_closed, rsel, rtop = not show_closed, 0, 0
         elif ch == ord("d"):
             show_discussed, rsel, rtop = not show_discussed, 0, 0
         elif ch == ord("r") or (ch == -1 and time.time() - last > STATUS_TTL):
-            model.refresh(force_github=(ch == ord("r")), load_all=show_all, progress=draw)
+            BG["r"].start(force_github=(ch == ord("r")), load_all=show_all)
             last = time.time()
         items, selectable, rows = draw()
 
@@ -1237,6 +1295,7 @@ def save_prefs(model, **extra):
 
 
 def run_ui(stdscr, model, args):
+    BG["r"] = Refresher(model)
     prefs_path = PREFS_PATH
     prefs = load_json(prefs_path, {})
     model.tab_order = prefs.get("tab_order", {}) if isinstance(prefs.get("tab_order"), dict) else {}

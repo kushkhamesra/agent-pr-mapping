@@ -83,6 +83,9 @@ FAKE_GH = textwrap.dedent('''\
     #!/usr/bin/env python3
     import json, re, sys
     q = " ".join(sys.argv[1:])
+    import os, time
+    open(os.path.join(os.environ["HOME"], "gh-queries.log"), "a").write(q + "\\n")
+    time.sleep(float(os.environ.get("FAKE_GH_SLEEP", "0")))
     st = {"101": ("OPEN", False, "SUCCESS", "REVIEW_REQUIRED"), "7": ("OPEN", True, "PENDING", None),
           "90": ("MERGED", False, "SUCCESS", "APPROVED"), "50": ("OPEN", False, "FAILURE", "CHANGES_REQUESTED"),
           "120": ("OPEN", False, "FAILURE", None), "130": ("OPEN", False, "SUCCESS", "APPROVED"),
@@ -223,6 +226,55 @@ def test_unresolved_comments(env):
     check("approved with open comments isn't 'ready to merge'", mod.needs_reason(approved) == "1 unresolved comment", mod.needs_reason(approved))
     replied = dict(base, reviewThreads={"nodes": [t("me")]})
     check("your reply clears it", mod.needs_reason(replied) is None, mod.needs_reason(replied))
+
+
+def test_only_live_prs_rechecked(env, home):
+    run(env, "--plain", "--all", "--closed")              # fills the cache
+    cache = os.path.join(home, ".cache", "agent-prs", "statuses.json")
+    data = json.load(open(cache))
+    data["time"] = 0                                       # make it due for a refresh
+    json.dump(data, open(cache, "w"))
+    log = os.path.join(home, "gh-queries.log")
+    open(log, "w").close()
+    run(env, "--plain", "--all", "--closed")
+    q = open(log).read()
+    check("timed refresh re-checks open PRs", "p101:" in q, q[:300])
+    check("timed refresh skips merged PRs", "p90:" not in q, q[:300])
+
+
+def test_refresh_does_not_freeze(env, home):
+    slow = dict(env, FAKE_GH_SLEEP="5")
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.clear()
+        os.environ.update(slow, TERM="xterm-256color", COLUMNS="110", LINES="20")
+        os.execvp(sys.executable, [sys.executable, AGENT_PRS, "--session", "Payments"])
+    buf = b""
+
+    def read(t):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                try:
+                    buf += os.read(fd, 65536)
+                except OSError:
+                    return
+
+    read(3)                       # cache is warm, so the first screen is quick
+    os.write(fd, b"r")            # forces a refresh that takes ~5s
+    read(0.8)
+    before = len(buf)
+    started = time.time()
+    os.write(fd, b"v")            # keys must still work during the refresh: switch view
+    read(0.8)
+    text = buf[before:].decode(errors="ignore")
+    shown = buf.decode(errors="ignore")
+    check("footer shows refresh progress", "Checking" in shown or "Refreshing" in shown, shown[-300:])
+    check("keys still work during a slow refresh", "m:merged" in text and time.time() - started < 3, text[-300:])
+    os.write(fd, b"q")
+    read(1)
 
 
 def test_config(env, home):
@@ -387,11 +439,13 @@ def main():
         test_plain(env)
         test_overview_shows_everything(env)
         test_unresolved_comments(env)
+        test_only_live_prs_rechecked(env, home)
         test_config(env, home)
         test_debug(env)
         test_interactive(env, home)
         test_needs_you_and_go_to(env, home)
         test_wide_layout_and_block_detection(env, home)
+        test_refresh_does_not_freeze(env, home)
         test_herdr(env, home)
     finally:
         shutil.rmtree(home, ignore_errors=True)
