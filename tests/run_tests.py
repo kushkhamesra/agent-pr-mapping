@@ -85,8 +85,10 @@ FAKE_GH = textwrap.dedent('''\
     q = " ".join(sys.argv[1:])
     st = {"101": ("OPEN", False, "SUCCESS", "REVIEW_REQUIRED"), "7": ("OPEN", True, "PENDING", None),
           "90": ("MERGED", False, "SUCCESS", "APPROVED"), "50": ("OPEN", False, "FAILURE", "CHANGES_REQUESTED"),
-          "120": ("OPEN", False, "FAILURE", None), "130": ("OPEN", False, "SUCCESS", "APPROVED")}
-    data, cur = {}, None
+          "120": ("OPEN", False, "FAILURE", None), "130": ("OPEN", False, "SUCCESS", "APPROVED"),
+          "140": ("OPEN", False, "FAILURE", "REVIEW_REQUIRED"), "150": ("OPEN", False, "SUCCESS", None)}
+    data, cur = {"viewer": {"login": "me"}}, None
+    others = {"150"}  # PRs written by someone else
     for m in re.finditer(r'(r\\d+): repository|p(\\d+): pullRequest', q):
         if m.group(1):
             cur = m.group(1); data[cur] = {}
@@ -95,6 +97,7 @@ FAKE_GH = textwrap.dedent('''\
             data[cur]["p" + n] = {"number": int(n), "title": "PR %s title" % n, "url": "https://github.com/o/r/pull/" + n,
                 "state": s[0], "isDraft": s[1], "reviewDecision": s[3], "headRefName": "branch-" + n,
                 "baseRefName": "main", "updatedAt": "2026-01-01T00:00:00Z",
+                "author": {"login": "teammate" if n in others else "me"},
                 "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": s[2]}}}]}}
     print(json.dumps({"data": data}))
     ''')
@@ -136,6 +139,11 @@ def setup():
     write_jsonl(os.path.join(proj, C2 + ".jsonl"), [
         tool_use("t2", "gh pr create"), tool_result("t2", "https://github.com/o/r/pull/90"),
         tool_use("t3", "gh pr create"), tool_result("t3", "https://github.com/o/r/pull/120"),
+        # created with output hidden, then confirmed with `gh pr view` (how #21564 happened)
+        tool_use("t5", "gh pr create --draft >/dev/null"), tool_result("t5", ""),
+        tool_use("t6", "gh pr view my-branch --json url"), tool_result("t6", "140 https://github.com/o/r/pull/140"),
+        {"type": "pr-link", "prUrl": "https://github.com/o/r/pull/140"},
+        {"type": "pr-link", "prUrl": "https://github.com/o/r/pull/150"},
     ])
     write_jsonl(os.path.join(proj, C3 + ".jsonl"), [
         tool_use("t4", "gh pr create"), tool_result("t4", "https://github.com/o/r/pull/130"),
@@ -174,11 +182,14 @@ def test_plain(env):
     check("opened PRs found, incl. subagent", "#101" in out and "#7 " in out, out)
     check("tab matched from Rex block info", "Webhooks" in out and "Refunds" in out, out)
     check("merged hidden by default", "#90" not in out, out)
+    check("PR Claude Code linked and you wrote counts as opened", "#140" in out, out)
+    check("PR Claude Code linked but someone else wrote stays hidden", "#150" not in out, out)
     check("discussed hidden by default", "#50" not in out, out)
     out = run(env, "--plain", "--all", "--closed", "--discussed")
     check("--all shows every session", "Docs" in out and "Guides" in out, out)
     check("links.json fallback works", "#130" in out, out)
     check("--closed and --discussed", "#90" in out and "#50" in out and "(discussed)" in out, out)
+    check("someone else's linked PR shows as discussed", "#150" in out, out)
 
 
 def test_overview_shows_everything(env):

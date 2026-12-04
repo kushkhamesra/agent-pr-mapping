@@ -246,13 +246,14 @@ def find_transcripts(cids):
 
 
 def scan_transcript(path):
-    """PRs a transcript opened (output of `gh pr create` or a create-PR tool)
-    and PRs it only mentioned."""
-    creates, opened, mentioned = set(), set(), set()
+    """PRs a transcript opened (output of `gh pr create` or a create-PR tool),
+    PRs Claude Code itself linked to the conversation ("pr-link" entries), and
+    PRs it only mentioned."""
+    creates, opened, mentioned, linked = set(), set(), set(), set()
     try:
         f = open(path, errors="ignore")
     except OSError:
-        return opened, mentioned
+        return opened, mentioned, linked
     with f:
         for line in f:
             if "github.com" not in line and "pr create" not in line and "pull_request" not in line:
@@ -260,6 +261,9 @@ def scan_transcript(path):
             try:
                 entry = json.loads(line)
             except ValueError:
+                continue
+            if isinstance(entry, dict) and entry.get("type") == "pr-link":
+                linked |= pr_keys(json.dumps(entry))
                 continue
             msg = entry.get("message") if isinstance(entry, dict) else None
             content = msg.get("content") if isinstance(msg, dict) else None
@@ -287,11 +291,11 @@ def scan_transcript(path):
                         mentioned |= found
                 else:
                     mentioned |= pr_keys(json.dumps(c))
-    return opened, mentioned - opened
+    return opened, mentioned - opened, linked
 
 
 def conversation_prs(cid, files, cache):
-    opened, mentioned = set(), set()
+    opened, mentioned, linked = set(), set(), set()
     for path in files:
         try:
             st = os.stat(path)
@@ -299,26 +303,28 @@ def conversation_prs(cid, files, cache):
             continue
         sig = f"{st.st_mtime_ns}:{st.st_size}"
         hit = cache.get(path)
-        if not hit or hit.get("sig") != sig:
-            o, m = scan_transcript(path)
-            hit = cache[path] = {"sig": sig, "opened": sorted(o), "mentioned": sorted(m)}
+        if not hit or hit.get("sig") != sig or "linked" not in hit:
+            o, m, ln = scan_transcript(path)
+            hit = cache[path] = {"sig": sig, "opened": sorted(o), "mentioned": sorted(m), "linked": sorted(ln)}
         opened |= set(hit["opened"])
         mentioned |= set(hit["mentioned"])
-    return opened, mentioned - opened
+        linked |= set(hit["linked"])
+    return opened, mentioned - opened, linked
 
 
 # ---------------------------------------------------------------- GitHub
 
-FIELDS = ("number title url state isDraft headRefName baseRefName reviewDecision updatedAt "
+FIELDS = ("number title url state isDraft headRefName baseRefName reviewDecision updatedAt author { login } "
           "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }")
 
 
 def fetch_statuses(keys):
-    """{key: pr dict} via one batched GraphQL call per 40 PRs."""
+    """({key: pr dict}, error, your GitHub login) via one batched GraphQL call
+    per 40 PRs."""
     gh = shutil.which("gh") or next((p for p in ("/opt/homebrew/bin/gh", "/usr/local/bin/gh") if os.path.exists(p)), None)
     if not gh or not keys:
-        return {}, ("gh not found" if keys and not gh else "")
-    result, error = {}, ""
+        return {}, ("gh not found" if keys and not gh else ""), None
+    result, error, viewer = {}, "", None
     keys = sorted(keys)
     for start in range(0, len(keys), 40):
         chunk = keys[start:start + 40]
@@ -332,11 +338,12 @@ def fetch_statuses(keys):
             alias[f"r{i}"] = repo
             prs = " ".join(f"p{n}: pullRequest(number: {n}) {{ {FIELDS} }}" for n in nums)
             parts.append(f'r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {prs} }}')
-        query = "query { " + " ".join(parts) + " }"
+        query = "query { viewer { login } " + " ".join(parts) + " }"
         try:
             out = subprocess.run([gh, "api", "graphql", "-f", f"query={query}"],
                                  capture_output=True, text=True, timeout=30)
             data = json.loads(out.stdout or "{}").get("data") or {}
+            viewer = viewer or (data.get("viewer") or {}).get("login")
             if out.returncode != 0 and not data:
                 error = (out.stderr.strip().splitlines() or ["gh failed"])[-1]
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
@@ -345,7 +352,7 @@ def fetch_statuses(keys):
             for pk, pr in (data.get(a) or {}).items():
                 if pr:
                     result[f"{repo}#{pk[1:]}"] = pr
-    return result, error
+    return result, error, viewer
 
 
 def pr_status(pr):
@@ -439,6 +446,7 @@ class Model:
         self.cache = load_json(self.scan_cache_path, {})
         sc = load_json(self.status_cache_path, {})
         self.statuses, self.status_time = sc.get("prs", {}), sc.get("time", 0)
+        self.viewer = sc.get("viewer")
 
     def refresh(self, force_github=False, load_all=False, progress=None):
         say = progress or (lambda msg: None)
@@ -497,13 +505,15 @@ class Model:
             if not found and named.get(t["label"]) in idx:
                 found = [named[t["label"]]]
             t["convs"] = found
-            opened, mentioned = set(), set()
+            opened, mentioned, linked = set(), set(), set()
             for cid in found:
-                o, m = conversation_prs(cid, idx[cid], self.cache)
+                o, m, ln = conversation_prs(cid, idx[cid], self.cache)
                 opened |= o
                 mentioned |= m
+                linked |= ln
             t["opened"], t["mentioned"] = sorted(opened), sorted(mentioned - opened)
-            all_keys |= opened | mentioned
+            t["linked"] = sorted(linked - opened)
+            all_keys |= opened | mentioned | linked
             if not found and "agent-prs" not in t["blob"]:
                 self.unlinked += 1
         save_json(self.scan_cache_path, self.cache)
@@ -516,16 +526,27 @@ class Model:
         step("scan logs")
 
         stale = force_github or time.time() - self.status_time > STATUS_TTL
-        ask = all_keys if stale else all_keys - set(self.statuses)
+        # entries cached before author was fetched count as missing
+        known = {k for k, v in self.statuses.items() if isinstance(v, dict) and "author" in v}
+        ask = all_keys if stale else all_keys - known
         if ask:
             say(f"Checking {len(ask)} PRs on GitHub")
-            fresh, err = fetch_statuses(ask)
+            fresh, err, viewer = fetch_statuses(ask)
             self.statuses.update(fresh)
+            self.viewer = viewer or self.viewer
             if err:
                 self.error = self.error or f"GitHub: {err}"
             elif stale:
                 self.status_time = time.time()
-            save_json(self.status_cache_path, {"time": self.status_time, "prs": self.statuses})
+            save_json(self.status_cache_path, {"time": self.status_time, "prs": self.statuses, "viewer": self.viewer})
+        # A PR Claude Code linked to the conversation counts as opened there
+        # when you wrote it (covers PRs created without `gh pr create` output).
+        for s in targets:
+            for t in s["tabs"]:
+                mine = {k for k in t.get("linked", [])
+                        if self.viewer and ((self.statuses.get(k) or {}).get("author") or {}).get("login") == self.viewer}
+                t["opened"] = sorted(set(t["opened"]) | mine)
+                t["mentioned"] = sorted((set(t["mentioned"]) | set(t.get("linked", []))) - set(t["opened"]))
         step(f"github ({len(ask)} PRs)")
 
     def rows(self, show_all, show_closed, show_discussed):

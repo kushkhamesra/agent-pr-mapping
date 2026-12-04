@@ -28,7 +28,7 @@ If you keep many Claude Code conversations open at once, PRs pile up across tabs
 - **Your order.** Move tabs with `J`/`K`, or press `s` to sort them by open PRs.
 - **One key away.** `Alt+Cmd+P` in Rex opens it for the session you're in.
 
-It only counts a PR as a conversation's own if the conversation created it (with `gh pr create` or a create-PR tool, including from subagents). PRs a conversation only linked to are hidden unless you press `d`.
+It only counts a PR as a conversation's own if the conversation created it: the PR came out of `gh pr create` or a create-PR tool (subagents included), or Claude Code recorded it as the conversation's PR and you're its author on GitHub. PRs a conversation only mentioned are hidden unless you press `d`.
 
 ## Requirements
 
