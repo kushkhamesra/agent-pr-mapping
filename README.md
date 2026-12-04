@@ -23,12 +23,14 @@ If you keep many Claude Code conversations open at once, PRs pile up across tabs
 ## What it does
 
 - **One list per conversation.** The left panel lists your Rex tabs with their open PR counts. The right panel shows the selected tab's PRs.
-- **"Needs you" first.** Open PRs with changes requested, failing checks, or approval and ready to merge, from every session, each labeled with the session and tab it came from. Press `g` to jump to that tab.
+- **"Needs you" first.** Open PRs with changes requested, failing checks, unresolved review comments waiting on you, or approval and ready to merge, from every session, each labeled with the session and tab it came from. Press `g` to jump to that tab.
 - **Live status.** Open or draft, checks, and review state from GitHub, refreshed every few minutes.
 - **Your order.** Move tabs with `J`/`K`, or press `s` to sort them by open PRs.
 - **One key away.** `Alt+Cmd+P` in Rex opens it for the session you're in.
 
 It only counts a PR as a conversation's own if the conversation created it: the PR came out of `gh pr create` or a create-PR tool (subagents included), or Claude Code recorded it as the conversation's PR and you're its author on GitHub. PRs a conversation only mentioned are hidden unless you press `d`.
+
+A review comment counts as waiting on you when its thread isn't resolved or outdated and someone else (a reviewer or a review bot) commented last. Once you reply, it stops counting.
 
 ## Requirements
 
@@ -108,7 +110,7 @@ Quit the agents in herdr first, so no conversation is open in two places. Claude
 | `refresh_seconds` | `180` | How often to re-check GitHub (minimum 30) |
 | `claude_dir` | `~/.claude` | Where Claude Code keeps its logs (`$CLAUDE_CONFIG_DIR` also works) |
 | `hide_repo_names` | `[]` | `"owner/repo"` entries whose name isn't shown on each row, such as your main repo |
-| `needs_you` | all `true` | Which of `changes_requested`, `failing_checks`, `approved` put a PR in "Needs you" |
+| `needs_you` | all `true` | Which of `changes_requested`, `failing_checks`, `unresolved_comments`, `approved` put a PR in "Needs you" |
 | `default_view` | `"panels"` | `"panels"` or `"list"` |
 
 Your tab order and last view are saved in `~/.config/agent-prs/prefs.json`.

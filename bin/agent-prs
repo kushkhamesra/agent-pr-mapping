@@ -42,6 +42,7 @@ DEFAULTS = {
         "changes_requested": True,
         "failing_checks": True,
         "approved": True,
+        "unresolved_comments": True,
     },
     "default_view": "panels",     # or "list"
 }
@@ -315,6 +316,7 @@ def conversation_prs(cid, files, cache):
 # ---------------------------------------------------------------- GitHub
 
 FIELDS = ("number title url state isDraft headRefName baseRefName reviewDecision updatedAt author { login } "
+          "reviewThreads(first: 50) { nodes { isResolved isOutdated comments(last: 1) { nodes { author { login } } } } } "
           "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }")
 
 
@@ -391,6 +393,9 @@ def badge(pr):
         return "↺ changes", "warn"
     if chk in ("FAILURE", "ERROR"):
         return "✗ checks", "bad"
+    n = waiting_comments(pr)
+    if n:
+        return (f"◇ {n} comments" if n < 10 else f"◇ {n} cmts") if n != 1 else "◇ 1 comment", "warn"
     if chk in ("PENDING", "EXPECTED"):
         return "● running", "dim"
     if rev == "APPROVED":
@@ -400,19 +405,42 @@ def badge(pr):
     return ("✓ checks", "dim") if chk == "SUCCESS" else ("", "dim")
 
 
+VIEWER = {"login": None}  # your GitHub login, set once statuses load
+
+
+def waiting_comments(pr):
+    """Review threads waiting on you: not resolved, not outdated, and someone
+    other than you commented last."""
+    me = VIEWER["login"]
+    count = 0
+    for t in (((pr or {}).get("reviewThreads") or {}).get("nodes") or []):
+        if not isinstance(t, dict) or t.get("isResolved") or t.get("isOutdated"):
+            continue
+        last = (((t.get("comments") or {}).get("nodes") or [None])[-1]) or {}
+        if me and (last.get("author") or {}).get("login") == me:
+            continue
+        count += 1
+    return count
+
+
 def needs_reason(pr):
-    """Why an open PR is waiting on you, or None."""
+    """Why an open PR is waiting on you ("checks failing · 2 unresolved
+    comments"), or None."""
     if pr_status(pr) != "open":
         return None
     rules = CONFIG["needs_you"]
     chk, rev = check_state(pr), pr.get("reviewDecision")
+    reasons = []
     if rev == "CHANGES_REQUESTED" and rules.get("changes_requested"):
-        return "changes requested"
+        reasons.append("changes requested")
     if chk in ("FAILURE", "ERROR") and rules.get("failing_checks"):
-        return "checks failing"
-    if rev == "APPROVED" and chk not in ("PENDING", "EXPECTED", "FAILURE", "ERROR") and rules.get("approved"):
-        return "approved, ready to merge"
-    return None
+        reasons.append("checks failing")
+    n = waiting_comments(pr) if rules.get("unresolved_comments", True) else 0
+    if n:
+        reasons.append(f"{n} unresolved comment{'s' if n != 1 else ''}")
+    if not reasons and rev == "APPROVED" and chk not in ("PENDING", "EXPECTED", "FAILURE", "ERROR") and rules.get("approved"):
+        reasons.append("approved, ready to merge")
+    return " · ".join(reasons) or None
 
 
 def ago(iso):
@@ -447,6 +475,7 @@ class Model:
         sc = load_json(self.status_cache_path, {})
         self.statuses, self.status_time = sc.get("prs", {}), sc.get("time", 0)
         self.viewer = sc.get("viewer")
+        VIEWER["login"] = self.viewer
 
     def refresh(self, force_github=False, load_all=False, progress=None):
         say = progress or (lambda msg: None)
@@ -527,13 +556,14 @@ class Model:
 
         stale = force_github or time.time() - self.status_time > STATUS_TTL
         # entries cached before author was fetched count as missing
-        known = {k for k, v in self.statuses.items() if isinstance(v, dict) and "author" in v}
+        known = {k for k, v in self.statuses.items() if isinstance(v, dict) and "author" in v and "reviewThreads" in v}
         ask = all_keys if stale else all_keys - known
         if ask:
             say(f"Checking {len(ask)} PRs on GitHub")
             fresh, err, viewer = fetch_statuses(ask)
             self.statuses.update(fresh)
             self.viewer = viewer or self.viewer
+            VIEWER["login"] = self.viewer
             if err:
                 self.error = self.error or f"GitHub: {err}"
             elif stale:
@@ -1055,7 +1085,7 @@ def tui_panels(stdscr, model, args):
         texts = [row_text(p, t) for p, t in rows]
         # Column widths come from the content, so the status and number sit
         # right after the titles even if the terminal reports a wrong width.
-        fixed = 2 + 2 + 12 + numw + 1
+        fixed = 2 + 2 + 13 + numw + 1
         ow = min(max((len(o) for o, _ in texts), default=0), max(12, (rw - fixed) * 2 // 5))
         tw = min(max((len(t) for _, t in texts), default=0), max(8, rw - fixed - (ow + 2 if ow else 0)))
 
@@ -1078,8 +1108,8 @@ def tui_panels(stdscr, model, args):
                 x += ow + 2
             put(stdscr, yy, x, f"{fit(title, tw):<{tw}}  ", hl | (C["dim"] if discussed else 0))
             x += tw + 2
-            put(stdscr, yy, x, f"{label:<12}", C.get(tone, 0) | (hl & curses.A_REVERSE))
-            put(stdscr, yy, x + 12, f"{num:>{numw}}", C["dim"] | (hl & curses.A_REVERSE))
+            put(stdscr, yy, x, f"{label:<13}", C.get(tone, 0) | (hl & curses.A_REVERSE))
+            put(stdscr, yy, x + 13, f"{num:>{numw}}", C["dim"] | (hl & curses.A_REVERSE))
 
         # detail for the highlighted PR
         if rows:

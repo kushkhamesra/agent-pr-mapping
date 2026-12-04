@@ -5,7 +5,8 @@
   "needs_you": {
     "changes_requested": true,
     "failing_checks": true,
-    "approved": true
+    "approved": true,
+    "unresolved_comments": true
   },
   "default_view": "panels"
 }

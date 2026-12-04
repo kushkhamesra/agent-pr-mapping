@@ -89,6 +89,12 @@ FAKE_GH = textwrap.dedent('''\
           "140": ("OPEN", False, "FAILURE", "REVIEW_REQUIRED"), "150": ("OPEN", False, "SUCCESS", None)}
     data, cur = {"viewer": {"login": "me"}}, None
     others = {"150"}  # PRs written by someone else
+    def thread(last, resolved=False, outdated=False):
+        return {"isResolved": resolved, "isOutdated": outdated,
+                "comments": {"nodes": [{"author": {"login": last}}]}}
+    # #101: only the first thread is waiting on you
+    threads = {"101": [thread("reviewer"), thread("me"), thread("reviewer", resolved=True),
+                       thread("ai-review-bot", outdated=True)]}
     for m in re.finditer(r'(r\\d+): repository|p(\\d+): pullRequest', q):
         if m.group(1):
             cur = m.group(1); data[cur] = {}
@@ -98,6 +104,7 @@ FAKE_GH = textwrap.dedent('''\
                 "state": s[0], "isDraft": s[1], "reviewDecision": s[3], "headRefName": "branch-" + n,
                 "baseRefName": "main", "updatedAt": "2026-01-01T00:00:00Z",
                 "author": {"login": "teammate" if n in others else "me"},
+                "reviewThreads": {"nodes": threads.get(n, [])},
                 "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": s[2]}}}]}}
     print(json.dumps({"data": data}))
     ''')
@@ -197,6 +204,27 @@ def test_overview_shows_everything(env):
     check("a session with no agent tabs shows every session", "== Payments ==" in out and "== Docs ==" in out, out)
 
 
+def test_unresolved_comments(env):
+    from importlib.machinery import SourceFileLoader
+    mod = SourceFileLoader("agent_prs", AGENT_PRS).load_module()
+    mod.VIEWER["login"] = "me"
+
+    def t(last, resolved=False, outdated=False):
+        return {"isResolved": resolved, "isOutdated": outdated, "comments": {"nodes": [{"author": {"login": last}}]}}
+    base = {"state": "OPEN", "isDraft": False, "reviewDecision": "REVIEW_REQUIRED",
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}}
+    pr = dict(base, reviewThreads={"nodes": [t("reviewer"), t("me"), t("bot", resolved=True), t("bot", outdated=True)]})
+    check("only threads waiting on you count", mod.waiting_comments(pr) == 1, mod.waiting_comments(pr))
+    check("unresolved comments put a PR in Needs you", mod.needs_reason(pr) == "1 unresolved comment", mod.needs_reason(pr))
+    check("comment count shows on the row", mod.badge(pr)[0] == "◇ 1 comment", mod.badge(pr))
+    failing = dict(pr, commits={"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]})
+    check("reasons combine", mod.needs_reason(failing) == "checks failing · 1 unresolved comment", mod.needs_reason(failing))
+    approved = dict(base, reviewDecision="APPROVED", reviewThreads={"nodes": [t("reviewer")]})
+    check("approved with open comments isn't 'ready to merge'", mod.needs_reason(approved) == "1 unresolved comment", mod.needs_reason(approved))
+    replied = dict(base, reviewThreads={"nodes": [t("me")]})
+    check("your reply clears it", mod.needs_reason(replied) is None, mod.needs_reason(replied))
+
+
 def test_config(env, home):
     with open(os.path.join(home, ".config", "agent-prs", "config.json"), "w") as f:
         json.dump({"hide_repo_names": ["o/infra"]}, f)
@@ -286,16 +314,16 @@ def test_needs_you_and_go_to(env, home):
     read(3)
     text = buf.decode(errors="ignore")
     check("Needs you includes other sessions", "Payments › Refunds" in text, text[-800:])
+    check("PR with a waiting comment is in Needs you", "PR 101 title" in text, text[-800:])
     os.write(fd, b"\t")
     read(0.5)
-    rows = [l for l in text.splitlines()]
-    # first Needs-you row is the failing #120 from Payments › Refunds (sorted before Docs' #130)
+    # first Needs-you row is #101 from Payments › Webhooks (a review comment waits on you)
     os.write(fd, b"g")
     read(1.0)
     calls = [json.loads(l) for l in open(os.path.join(home, "rex-calls.log"))]
     selects = [c for c in calls if "session.select" in c]
     check("g shows that session and tab in the app",
-          ["-C", "client:01aa-app", "do", "session.select", "session_id=" + S1, "window_id=window:01aa-w2"] in selects, selects)
+          ["-C", "client:01aa-app", "do", "session.select", "session_id=" + S1, "window_id=window:01aa-w1"] in selects, selects)
     check("g doesn't count tabs by position", not any("client.tab.goto" in c for c in calls), calls[-5:])
     check("g shows where it switched", "Switched to" in buf.decode(errors="ignore"))
     os.write(fd, b"q")
@@ -358,6 +386,7 @@ def main():
     try:
         test_plain(env)
         test_overview_shows_everything(env)
+        test_unresolved_comments(env)
         test_config(env, home)
         test_debug(env)
         test_interactive(env, home)
