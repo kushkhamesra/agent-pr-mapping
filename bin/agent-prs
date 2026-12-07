@@ -191,21 +191,62 @@ def has_transcript(uuid):
     return bool(glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", uuid + ".jsonl")))
 
 
+DEFAULT_LABEL_RE = re.compile(r"^(Window|Tab) [0-9a-f]{6,}$|^Tab \d+$|^shell$")
+
+
+def block_call(sid, bid, method):
+    """Call a terminal's method (`rex block call METHOD -b BLOCK -s SESSION`).
+    Its output is already JSON, so no --json flag."""
+    if not REX:
+        return None
+    try:
+        out = subprocess.run([REX, "block", "call", method, "-b", bid, "-s", sid],
+                             capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    RAW.append({"args": ["block", "call", method, "-b", bid, "-s", sid], "rc": out.returncode,
+                "out": out.stdout[:1500], "err": out.stderr[:300]})
+    if out.returncode != 0:
+        return None
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        return out.stdout.strip() or None
+
+
+def title_text(reply):
+    """The title from a `title` reply, without the status symbols programs
+    like Claude Code put in front (e.g. "✳ Fix the build")."""
+    if isinstance(reply, dict):
+        reply = pick(reply, "title", "text", "value", "name")
+    if not isinstance(reply, str):
+        return ""
+    return re.sub(r"^[^\w(\[]+", "", reply.strip()).strip()
+
+
 def load_window(sid, i, w):
-    """One tab: its label plus everything Rex says about it, as text to search.
-    `inspect` is only asked when the cheap listing has no conversation ID in it."""
+    """One tab: its name plus everything Rex says about it, as text to search
+    for conversation IDs. A tab still named by Rex's placeholder label
+    ("Window 1679687c") takes its terminal's title, as Rex's sidebar does."""
     wid = ident(w, "window")
+    name = label(w)
     blob = [json.dumps(w)]
     if wid:
         blocks = as_list(rex_json("block", "ls", "-s", sid, "-w", wid, "--short=false"))
         blob += [json.dumps(b) for b in blocks]
+        bids = [b for b in (ident(x, "block") for x in blocks) if b]
+        if not name or DEFAULT_LABEL_RE.match(name):
+            for bid in bids:
+                t = title_text(block_call(sid, bid, "title"))
+                if t:
+                    name = t
+                    break
         if not any(has_transcript(u) for u in set(UUID_RE.findall("".join(blob)))):
-            for b in blocks:
-                bid = ident(b, "block")
-                ins = rex_json("block", "inspect", bid, "-s", sid) if bid else None
-                if ins:
-                    blob.append(json.dumps(ins))
-    return {"id": wid, "label": label(w) or f"Tab {i + 1}", "pos": i + 1, "blob": "\n".join(blob)}
+            for bid in bids:
+                rec = block_call(sid, bid, "program_resume_records")
+                if rec:
+                    blob.append(json.dumps(rec))
+    return {"id": wid, "label": name or f"Tab {i + 1}", "pos": i + 1, "blob": "\n".join(blob)}
 
 
 def load_tabs(sessions, progress):
@@ -1357,24 +1398,12 @@ def main():
             for t in s["tabs"] or []:
                 print(f"  tab {t['label']!r}: conversations {t.get('convs')}, opened {len(t.get('opened', []))} PRs")
         print("\nREX_SESSION:", os.environ.get("REX_SESSION"))
-        inspects = [r for r in RAW if r["args"][:2] == ["block", "inspect"]]
-        print(f"\nblock inspect replies: {len(inspects)}")
-        for r in inspects[:1]:
-            try:
-                data = json.loads(r["out"]) if len(r["out"]) < 6000 else None
-            except ValueError:
-                data = None
-            if data is None:
-                full = subprocess.run([REX, *r["args"], "--json"], capture_output=True, text=True, timeout=10).stdout
-                try:
-                    data = json.loads(full)
-                except ValueError:
-                    data = {}
-            api = data.get("api") or {}
-            print("  fields:", {k: v for k, v in data.items() if k != "api"})
-            for part in ("methods", "properties", "events"):
-                if isinstance(api.get(part), dict):
-                    print(f"  {part}: {', '.join(sorted(api[part]))}")
+        for method in ("title", "program_resume_records"):
+            calls = [r for r in RAW if r["args"][:3] == ["block", "call", method]]
+            ok = [r for r in calls if r["rc"] == 0]
+            print(f"\n{method}: {len(ok)} of {len(calls)} calls worked")
+            for r in (ok or calls)[:2]:
+                print("  " + (r["out"].strip() or r["err"].strip())[:400].replace("\n", " "))
         return
     if args.plain or not sys.stdout.isatty():
         model.refresh(load_all=args.all, progress=progress if sys.stderr.isatty() else None)

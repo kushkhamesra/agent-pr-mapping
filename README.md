@@ -87,13 +87,15 @@ If `g` doesn't take you to the right tab, run with `AGENT_PRS_DEBUG=1 agent-prs`
 
 With the hook installed, each time Claude Code starts, resumes, clears or compacts a conversation inside Rex, the hook records the conversation's ID against that terminal (Rex sets `$REX_BLOCK` in each one) in `~/.config/agent-prs/blocks.json`. A tab then shows the PRs of every conversation that ran in it, including ones from before a `/clear`.
 
-Conversations that were already open when you installed the hook are linked the next time they start or resume. Until then, `agent-prs` also looks for a conversation ID in what Rex reports about a tab (for example a tab running `claude --resume <id>`), and finally in `~/.config/agent-prs/links.json`:
+Conversations that were already open when you installed the hook are linked the next time they start or resume. Until then, `agent-prs` also looks for a conversation ID in what Rex reports about a tab, including the terminal's resume records (for example a tab running `claude --resume <id>`), and finally in `~/.config/agent-prs/links.json`:
 
 ```json
 { "Session name": { "Tab name": "<Claude Code conversation id>" } }
 ```
 
 A conversation's ID is its log file's name under `~/.claude/projects/`. `agent-prs --debug` shows which tabs matched.
+
+Tabs you've named keep their names. A tab that still has Rex's placeholder name (like "Window 1679687c") shows its terminal's title instead, as Rex's sidebar does.
 
 The hook prints nothing and always exits successfully, so it can't affect Claude. To remove it, delete its entry under `hooks.SessionStart` in `~/.claude/settings.json`.
 

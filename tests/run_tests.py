@@ -42,7 +42,8 @@ FAKE_REX = textwrap.dedent(f'''\
     elif a[:2] == ["window", "ls"]:
         s = a[a.index("-s") + 1]
         if s == "{S3}":
-            wins = [("window:01aa-w9", "zsh", "block:01aa-b9")]
+            wins = [("window:01aa-w9", "zsh", "block:01aa-b9"),
+                    ("window:01aa-w8", "Window 1679687c", "block:01aa-b8")]
         elif s == "{S1}":
             wins = [("window:01aa-w1", "Webhooks", "block:01aa-b1"), ("window:01aa-w2", "Refunds", "block:01aa-b2")]
         else:
@@ -53,13 +54,17 @@ FAKE_REX = textwrap.dedent(f'''\
         w = a[a.index("-w") + 1]
         out([{{"block_id": w.replace("w", "b"), "label": "shell"}}])
     elif a[:2] == ["block", "inspect"]:
-        b = a[2]
-        if b.endswith("b1"):
-            out({{"block_id": b, "resume": {{"argv": ["claude", "--resume", "{C1}"]}}}})
-        elif b.endswith("b2"):
-            out({{"block_id": b, "program": "claude --resume {C2}"}})
+        out({{"block_id": a[2]}})
+    elif a[:2] == ["block", "call"]:
+        method, b = a[2], a[a.index("-b") + 1]
+        if method == "title":
+            out({{"title": "⠂ AXI-1150 selective traversal" if b.endswith("b8") else "✳ Some task"}})
+        elif method == "program_resume_records":
+            convs = {{"b1": "{C1}", "b2": "{C2}"}}
+            hit = [c for k, c in convs.items() if b.endswith(k)]
+            out({{"records": [{{"program": "claude", "argv": ["claude", "--resume", c]}} for c in hit]}})
         else:
-            out({{"block_id": b}})
+            sys.stderr.write("unknown method\\n"); sys.exit(1)
     elif a[:1] == ["new"]:
         out({{"session_id": "session:new-" + a[1].replace(" ", "-")}})
     elif a[:2] == ["window", "new"]:
@@ -193,7 +198,7 @@ def test_plain(env):
     out = run(env, "--plain", "--session", "Payments", "--this-session")
     check("scopes to one session", "== Payments ==" in out and "Docs" not in out, out)
     check("opened PRs found, incl. subagent", "#101" in out and "#7 " in out, out)
-    check("tab matched from Rex block info", "Webhooks" in out and "Refunds" in out, out)
+    check("tab matched from Rex's resume records", "Webhooks" in out and "Refunds" in out and "#101" in out and "#120" in out, out)
     check("merged hidden by default", "#90" not in out, out)
     check("PR Claude Code linked and you wrote counts as opened", "#140" in out, out)
     check("PR Claude Code linked but someone else wrote stays hidden", "#150" not in out, out)
@@ -217,6 +222,16 @@ def test_scope_setting_and_memory(env, home):
     out = run(env, "--plain", "--session", "Payments", "--all")
     check("--all overrides the remembered choice", "== Docs ==" in out, out)
     os.remove(os.path.join(cfg, "prefs.json"))
+
+
+def test_tab_titles(env, home):
+    # A tab still named "Window 1679687c" takes its terminal's title, minus Claude's spinner.
+    blocks = os.path.join(home, ".config", "agent-prs", "blocks.json")
+    json.dump({"block:01aa-b8": {"conversations": [C3]}}, open(blocks, "w"))
+    out = run(env, "--plain", "--all", "--closed")
+    check("placeholder tab names use the terminal title", "AXI-1150 selective traversal" in out and "Window 1679687c" not in out, out)
+    check("tabs you named keep their name", "Webhooks" in out and "Some task" not in out, out)
+    os.remove(blocks)
 
 
 def test_overview_shows_everything(env):
@@ -504,6 +519,7 @@ def main():
         test_plain(env)
         test_overview_shows_everything(env)
         test_scope_setting_and_memory(env, home)
+        test_tab_titles(env, home)
         test_unresolved_comments(env)
         test_only_live_prs_rechecked(env, home)
         test_config(env, home)
