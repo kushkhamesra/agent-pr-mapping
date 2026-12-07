@@ -189,6 +189,8 @@ def check(name, cond, detail=""):
 
 def test_plain(env):
     out = run(env, "--plain", "--session", "Payments")
+    check("shows every session by default, wherever it's opened", "== Payments ==" in out and "== Docs ==" in out, out)
+    out = run(env, "--plain", "--session", "Payments", "--this-session")
     check("scopes to one session", "== Payments ==" in out and "Docs" not in out, out)
     check("opened PRs found, incl. subagent", "#101" in out and "#7 " in out, out)
     check("tab matched from Rex block info", "Webhooks" in out and "Refunds" in out, out)
@@ -201,6 +203,20 @@ def test_plain(env):
     check("links.json fallback works", "#130" in out, out)
     check("--closed and --discussed", "#90" in out and "#50" in out and "(discussed)" in out, out)
     check("someone else's linked PR shows as discussed", "#150" in out, out)
+
+
+def test_scope_setting_and_memory(env, home):
+    cfg = os.path.join(home, ".config", "agent-prs")
+    json.dump({"scope": "session"}, open(os.path.join(cfg, "config.json"), "w"))
+    out = run(env, "--plain", "--session", "Payments")
+    check("scope setting can make one session the default", "== Payments ==" in out and "== Docs ==" not in out, out)
+    os.remove(os.path.join(cfg, "config.json"))
+    json.dump({"scope": "session"}, open(os.path.join(cfg, "prefs.json"), "w"))
+    out = run(env, "--plain", "--session", "Payments")
+    check("remembers the last a choice", "== Docs ==" not in out, out)
+    out = run(env, "--plain", "--session", "Payments", "--all")
+    check("--all overrides the remembered choice", "== Docs ==" in out, out)
+    os.remove(os.path.join(cfg, "prefs.json"))
 
 
 def test_overview_shows_everything(env):
@@ -281,7 +297,7 @@ def test_refresh_does_not_freeze(env, home):
 def test_config(env, home):
     with open(os.path.join(home, ".config", "agent-prs", "config.json"), "w") as f:
         json.dump({"hide_repo_names": ["o/infra"]}, f)
-    out = run(env, "--plain", "--session", "Payments")
+    out = run(env, "--plain", "--session", "Payments", "--this-session")
     check("hide_repo_names hides the repo label", "[infra]" not in out and "#7 " in out, out)
     os.remove(os.path.join(home, ".config", "agent-prs", "config.json"))
 
@@ -390,7 +406,7 @@ def test_wide_layout_and_block_detection(env, home):
     if pid == 0:
         os.environ.clear()
         os.environ.update(env, TERM="xterm-256color", REX_BLOCK="block:01aa-b2")
-        os.execvp(sys.executable, [sys.executable, AGENT_PRS])
+        os.execvp(sys.executable, [sys.executable, AGENT_PRS, "--this-session"])
     import fcntl, struct, termios
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 300, 0, 0))
     buf = b""
@@ -487,6 +503,7 @@ def main():
     try:
         test_plain(env)
         test_overview_shows_everything(env)
+        test_scope_setting_and_memory(env, home)
         test_unresolved_comments(env)
         test_only_live_prs_rechecked(env, home)
         test_config(env, home)

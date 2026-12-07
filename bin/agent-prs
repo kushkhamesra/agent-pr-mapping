@@ -47,6 +47,7 @@ DEFAULTS = {
         "unresolved_comments": True,
     },
     "default_view": "panels",     # or "list"
+    "scope": "all",               # "all" sessions, or "session": the one it's opened from
 }
 
 
@@ -924,6 +925,7 @@ def tui(stdscr, model, args):
             sel = max(0, sel - 1)
         elif ch == ord("a"):
             show_all, sel, top = not show_all, 0, 0
+            save_prefs(model, scope="all" if show_all else "session")
         elif ch == ord("m"):
             show_closed, sel = not show_closed, 0
         elif ch == ord("d"):
@@ -1288,6 +1290,7 @@ def tui_panels(stdscr, model, args):
                             time.time() + 4]
         elif ch == ord("a"):
             show_all, lsel, rsel, rtop, ltop = not show_all, 0, 0, 0, 0
+            save_prefs(model, scope="all" if show_all else "session")
         elif ch == ord("m"):
             show_closed, rsel, rtop = not show_closed, 0, 0
         elif ch == ord("d"):
@@ -1323,7 +1326,8 @@ def run_ui(stdscr, model, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--all", action="store_true", help="every Rex session, not just this one")
+    ap.add_argument("--all", action="store_true", help="every Rex session (the default)")
+    ap.add_argument("--this-session", action="store_true", help="only the Rex session it's opened from")
     ap.add_argument("--session", help="Rex session id or name (default: the one this runs in)")
     ap.add_argument("--closed", action="store_true", help="include merged and closed PRs")
     ap.add_argument("--discussed", action="store_true", help="include PRs a conversation only mentioned")
@@ -1331,6 +1335,12 @@ def main():
     ap.add_argument("--list", action="store_true", help="start in the single-list view")
     ap.add_argument("--debug", action="store_true", help="show what Rex reports")
     args = ap.parse_args()
+    # Scope: command line, else what `a` last chose, else the scope setting.
+    if not args.all and not args.this_session:
+        saved = load_json(PREFS_PATH, {}).get("scope")
+        args.all = (saved or CONFIG.get("scope", "all")) != "session"
+    elif args.this_session:
+        args.all = False
 
     model = Model(args.session)
     def progress(msg):
@@ -1348,9 +1358,23 @@ def main():
                 print(f"  tab {t['label']!r}: conversations {t.get('convs')}, opened {len(t.get('opened', []))} PRs")
         print("\nREX_SESSION:", os.environ.get("REX_SESSION"))
         inspects = [r for r in RAW if r["args"][:2] == ["block", "inspect"]]
-        print(f"\nblock inspect replies ({len(inspects)}), first one:")
+        print(f"\nblock inspect replies: {len(inspects)}")
         for r in inspects[:1]:
-            print(json.dumps(r, indent=1))
+            try:
+                data = json.loads(r["out"]) if len(r["out"]) < 6000 else None
+            except ValueError:
+                data = None
+            if data is None:
+                full = subprocess.run([REX, *r["args"], "--json"], capture_output=True, text=True, timeout=10).stdout
+                try:
+                    data = json.loads(full)
+                except ValueError:
+                    data = {}
+            api = data.get("api") or {}
+            print("  fields:", {k: v for k, v in data.items() if k != "api"})
+            for part in ("methods", "properties", "events"):
+                if isinstance(api.get(part), dict):
+                    print(f"  {part}: {', '.join(sorted(api[part]))}")
         return
     if args.plain or not sys.stdout.isatty():
         model.refresh(load_all=args.all, progress=progress if sys.stderr.isatty() else None)

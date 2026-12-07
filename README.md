@@ -65,7 +65,7 @@ Press **Alt+Cmd+P** in any Rex session, or run `agent-prs` in a Rex tab.
 | `g` | Go to the Rex tab the PR came from (needs **Remote Control** on in Rex Settings › General) |
 | `J` / `K` | Move the selected tab down / up (saved) |
 | `s` | Sort tabs by open PRs |
-| `a` | This session / all sessions |
+| `a` | All sessions / just the session it was opened from (remembered) |
 | `m` | Include merged and closed PRs |
 | `d` | Include PRs a conversation only discussed |
 | `r` | Refresh now |
@@ -76,7 +76,7 @@ Press **Alt+Cmd+P** in any Rex session, or run `agent-prs` in a Rex tab.
 Other ways to run it:
 
 ```sh
-agent-prs --all       # every session
+agent-prs --this-session   # only the Rex session you're in (default: every session)
 agent-prs --plain     # print once, no interactive screen
 agent-prs --debug     # show what Rex reports and which conversation each tab matched
 ```
@@ -119,8 +119,9 @@ Quit the agents in herdr first, so no conversation is open in two places. Claude
 | `hide_repo_names` | `[]` | `"owner/repo"` entries whose name isn't shown on each row, such as your main repo |
 | `needs_you` | all `true` | Which of `changes_requested`, `failing_checks`, `unresolved_comments`, `approved` put a PR in "Needs you" |
 | `default_view` | `"panels"` | `"panels"` or `"list"` |
+| `scope` | `"all"` | `"all"` sessions, or `"session"` for just the one it's opened from. Pressing `a` overrides this and is remembered |
 
-Your tab order and last view are saved in `~/.config/agent-prs/prefs.json`.
+Your tab order, last view and last `a` choice are saved in `~/.config/agent-prs/prefs.json`.
 
 ## Privacy
 
